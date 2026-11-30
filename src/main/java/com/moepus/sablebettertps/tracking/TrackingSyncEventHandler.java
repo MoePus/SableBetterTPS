@@ -24,15 +24,14 @@ public final class TrackingSyncEventHandler {
 
     @SubscribeEvent
     public static void respawned(PlayerEvent.PlayerRespawnEvent event) {
-        purge(event);
+        if (ConfigManager.get().trackingSync() && event.getEntity() instanceof ServerPlayer player) {
+            var current = player.serverLevel();
+            PlayerTrackingPurger.purgeOtherLevels(current.getServer(), current, player.getUUID());
+        }
     }
 
     @SubscribeEvent
     public static void loggedOut(PlayerEvent.PlayerLoggedOutEvent event) {
-        purge(event);
-    }
-
-    private static void purge(PlayerEvent event) {
         if (ConfigManager.get().trackingSync() && event.getEntity() instanceof ServerPlayer player) {
             PlayerTrackingPurger.purgeAcrossServer(player.serverLevel().getServer(), player.getUUID());
         }

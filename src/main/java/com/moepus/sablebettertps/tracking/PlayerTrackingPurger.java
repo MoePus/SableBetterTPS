@@ -19,6 +19,12 @@ public final class PlayerTrackingPurger {
         }
     }
 
+    public static void purgeOtherLevels(MinecraftServer server, ServerLevel currentLevel, UUID playerUuid) {
+        for (var level : server.getAllLevels()) {
+            if (level != currentLevel) purgeInLevel(level, playerUuid);
+        }
+    }
+
     public static void purgeInLevel(ServerLevel level, UUID playerUuid) {
         var container = SubLevelContainer.getContainer(level);
         if (container != null) {
