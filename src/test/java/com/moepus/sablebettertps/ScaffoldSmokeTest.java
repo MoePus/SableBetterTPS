@@ -28,7 +28,7 @@ class ScaffoldSmokeTest {
     @Test
     void writesCommentedDefaultsOnFirstLoad() throws IOException {
         var path = tempDir.resolve("config/sablebettertps.toml");
-        var expected = new SableBetterTpsConfig(true, true, true, true, 256);
+        var expected = new SableBetterTpsConfig(true, true, true, true, true, 256);
         assertEquals(expected, ConfigManager.loadFrom(path));
         String written = Files.readString(path);
         assertTrue(written.lines().anyMatch(line -> line.startsWith("#")));
@@ -41,7 +41,7 @@ class ScaffoldSmokeTest {
     void fillsMissingKeysAndClampsNegativeTicketCaps() throws IOException {
         var path = tempDir.resolve("sablebettertps.toml");
         Files.writeString(path, "# Keep this comment\nnativeRapier = false\ndependencyTicketCap = 128\n");
-        assertEquals(new SableBetterTpsConfig(false, true, true, true, 128), ConfigManager.loadFrom(path));
+        assertEquals(new SableBetterTpsConfig(false, true, true, true, true, 128), ConfigManager.loadFrom(path));
         String completed = Files.readString(path);
         assertTrue(completed.contains("# Keep this comment"));
         assertTrue(completed.contains("storageEngine = true"));
@@ -66,7 +66,8 @@ class ScaffoldSmokeTest {
             "storageEngine, storage, true",
             "lifecycleGuard, lifecycle, true",
             "lifecycleGuard, ticket, true",
-            "trackingSync, tracking, true"
+            "trackingSync, tracking, true",
+            "entityCollision, collision, true"
     })
     void gatesEachMixinPackageByItsOwnSetting(String key, String pkg, boolean defaultEnabled) throws IOException {
         String mixin = MIXINS + pkg + ".ExampleMixin";
@@ -93,7 +94,7 @@ class ScaffoldSmokeTest {
         var enabled = SableBetterTpsConfig.defaults();
         assertFalse(MixinPlugin.shouldApply(CREATE_TARGET, mixin, enabled, name -> false));
         assertTrue(MixinPlugin.shouldApply(CREATE_TARGET, mixin, enabled, CREATE_TARGET::equals));
-        var disabled = new SableBetterTpsConfig(true, true, false, true, 256);
+        var disabled = new SableBetterTpsConfig(true, true, false, true, true, 256);
         assertFalse(MixinPlugin.shouldApply(CREATE_TARGET, mixin, disabled, name -> fail("Unexpected target lookup")));
     }
 

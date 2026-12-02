@@ -8,7 +8,8 @@ public enum MixinFeature {
     NATIVE_RAPIER("rapier", SableBetterTpsConfig::nativeRapier),
     STORAGE_ENGINE("storage", SableBetterTpsConfig::storageEngine),
     LIFECYCLE_GUARD("lifecycle", SableBetterTpsConfig::lifecycleGuard),
-    TRACKING_SYNC("tracking", SableBetterTpsConfig::trackingSync);
+    TRACKING_SYNC("tracking", SableBetterTpsConfig::trackingSync),
+    ENTITY_COLLISION("collision", SableBetterTpsConfig::entityCollision);
 
     final String mixinPrefix;
     private final Predicate<SableBetterTpsConfig> enabled;

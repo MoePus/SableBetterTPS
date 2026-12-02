@@ -68,7 +68,7 @@ class StorageStatefulFuzzTest {
         HoldingFixture.set(ModConfigSpec.ConfigValue.class, pruning, "cachedValue", true);
         HoldingFixture.set(ModConfigSpec.ConfigValue.class, playerUnload, "cachedValue", false);
         HoldingFixture.set(ConfigManager.class, null, "active",
-                new SableBetterTpsConfig(true, true, true, true, TICKET_CAP));
+                new SableBetterTpsConfig(true, true, true, true, true, TICKET_CAP));
         try {
             for (int seed = 0; seed < SEEDS; seed++) {
                 runSeed(dir.resolve("seed-" + seed), seed);

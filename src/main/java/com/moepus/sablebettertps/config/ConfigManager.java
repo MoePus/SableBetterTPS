@@ -47,10 +47,11 @@ public final class ConfigManager {
         addDefault(toml, "storageEngine", defaults.storageEngine(), "Save sublevels and their holding chunks transactionally.");
         addDefault(toml, "lifecycleGuard", defaults.lifecycleGuard(), "Clean up incomplete sublevel loads and removals.");
         addDefault(toml, "trackingSync", defaults.trackingSync(), "Synchronize sublevel tracking across dimension changes.");
+        addDefault(toml, "entityCollision", defaults.entityCollision(), "Prune sublevel entity collision trajectories and scan sparse non-air voxels.");
         addDefault(toml, "dependencyTicketCap", defaults.dependencyTicketCap(), "Maximum number of dependency chunk tickets.");
 
         var config = new SableBetterTpsConfig(toml.get("nativeRapier"), toml.get("storageEngine"),
-                toml.get("lifecycleGuard"), toml.get("trackingSync"),
+                toml.get("lifecycleGuard"), toml.get("trackingSync"), toml.get("entityCollision"),
                 Math.clamp(toml.getLong("dependencyTicketCap"), Integer.MIN_VALUE, Integer.MAX_VALUE));
         if (toml.size() != previousSize) {
             try {

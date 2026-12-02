@@ -291,7 +291,7 @@ class HoldingDependencyAndTicketTrackerTest {
             var cfgField = com.moepus.sablebettertps.config.ConfigManager.class.getDeclaredField("active");
             cfgField.setAccessible(true);
             var prevCfg = cfgField.get(null);
-            cfgField.set(null, new com.moepus.sablebettertps.config.SableBetterTpsConfig(true, true, true, true, 12));
+            cfgField.set(null, new com.moepus.sablebettertps.config.SableBetterTpsConfig(true, true, true, true, true, 12));
             try {
                 UUID r1 = UUID.randomUUID(), r2 = UUID.randomUUID(), uRoot = UUID.randomUUID();
                 var cR2 = f.chunk(new ChunkPos(-206, -2), true); cR2.markKeepLoaded();
