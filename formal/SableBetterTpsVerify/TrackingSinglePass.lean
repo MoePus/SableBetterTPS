@@ -1,4 +1,4 @@
--- Java-Source: src/main/java/com/moepus/sablebettertps/tracking/SubLevelTrackingEngine.java sha256:4df159350354071a59b5760b8cf1c7664976575cb8bb1dba0479ce4a29cfb664
+-- Java-Source: src/main/java/com/moepus/sablebettertps/tracking/SubLevelTrackingEngine.java sha256:a05ad5f741aeefbe13602ddd1c2a53a9375e6e997455e70931bc89193a599f96
 -- Java-Source: src/main/java/com/moepus/sablebettertps/mixin/tracking/ServerPlayerTrackingMixin.java sha256:3f23906645306acfeac5ca786cc084d699755ce4c0a241ab3a16ef0fac8c62e8
 -- Java-Source: src/main/java/com/moepus/sablebettertps/mixin/tracking/SubLevelTrackingSystemMixin.java sha256:ec9a7c2cf04d3405b2fcd2553aceafaafec167e6e1a8debb4ce021b95e024b28
 -- Java-Source: src/main/java/com/moepus/sablebettertps/tracking/PlayerUpdates.java sha256:ce86774f01bff5034927e61a1507a18fb6412c6d827fad56f1713ccc0b71c18f
@@ -323,5 +323,137 @@ theorem buildSpooledFrames_preserves_filtering_and_wire_acceptance
   refine ⟨fun i hi => ?_, hMapTicks frames start none (fun _ h => nomatch h)⟩
   rw [hMapUpdates frames start, List.getElem?_map, List.getElem?_eq_getElem hi]
   rfl
+
+/-- Server-client synchronization state for one `(player, plot)` pair.
+    Models `SubLevelTrackingEngine.beginTick`/`finishTick` and `TrackingSyncEventHandler`. -/
+structure PlotSyncState where
+  serverTracking : Bool
+  clientHasPlot : Bool
+  clientCrashed : Bool
+  deriving DecidableEq
+
+def PlotSyncInv (s : PlotSyncState) : Prop :=
+  s.serverTracking = s.clientHasPlot ∧ s.clientCrashed = false
+
+inductive PlotSyncEvent where
+  | tick (inLevelPlayers onlineInSameDim shouldLoad : Bool)
+  | respawnSameDim
+  | changeDimOrLogout
+  | subLevelRemoved
+  deriving DecidableEq
+
+/-- Well-formedness of runtime inputs:
+    a player present in `level.players()` is online in the same dimension,
+    and a player who is no longer online in the same dimension has already
+    discarded the client `ClientLevel` (so `clientHasPlot = false`). -/
+def PlotSyncEvent.valid (s : PlotSyncState) : PlotSyncEvent → Prop
+  | .tick inLevelPlayers onlineInSameDim _ =>
+      (inLevelPlayers = true → onlineInSameDim = true) ∧
+      (onlineInSameDim = false → s.clientHasPlot = false)
+  | .respawnSameDim => True
+  | .changeDimOrLogout => True
+  | .subLevelRemoved => True
+
+/-- Unprotected removal pass that silently drops any tracked UUID absent from `level.players()`. -/
+def unguardedTick (inLevelPlayers shouldLoad : Bool) (s : PlotSyncState) : PlotSyncState :=
+  let afterRemoval : PlotSyncState :=
+    if s.serverTracking then
+      if inLevelPlayers then
+        if shouldLoad then s
+        else { s with serverTracking := false, clientHasPlot := false }
+      else
+        { s with serverTracking := false }
+    else s
+  if inLevelPlayers && shouldLoad && !afterRemoval.serverTracking then
+    if afterRemoval.clientHasPlot then
+      { afterRemoval with serverTracking := true, clientCrashed := true }
+    else
+      { afterRemoval with serverTracking := true, clientHasPlot := true }
+  else afterRemoval
+
+/-- Counterexample: a 1-tick absence from `level.players()` while remaining in the same dimension
+    silently drops `serverTracking` without sending `StopTracking`, so the next tick emits a
+    duplicate `StartTracking` and crashes the client (`Plot already exists`). -/
+theorem unguardedSilentDrop_crashes_client :
+    let s0 : PlotSyncState := ⟨true, true, false⟩
+    let s1 := unguardedTick false true s0
+    let s2 := unguardedTick true true s1
+    s1.serverTracking = false ∧ s1.clientHasPlot = true ∧ s2.clientCrashed = true := by
+  decide
+
+/-- Guarded transition matching `SubLevelTrackingEngine.beginTick`/`finishTick` and
+    `TrackingSyncEventHandler`: when a tracked UUID is absent from `level.players()`,
+    check `PlayerList` and only drop silently if the player is offline or in another dimension;
+    if still online in the same dimension, preserve `serverTracking` (sending `StopTracking`
+    if `!shouldLoad`). -/
+def stepPlotSync (s : PlotSyncState) : PlotSyncEvent → PlotSyncState
+  | .tick inLevelPlayers onlineInSameDim shouldLoad =>
+      let afterRemoval : PlotSyncState :=
+        if s.serverTracking then
+          if inLevelPlayers then
+            if shouldLoad then s
+            else { s with serverTracking := false, clientHasPlot := false }
+          else if onlineInSameDim then
+            if shouldLoad then s
+            else { s with serverTracking := false, clientHasPlot := false }
+          else
+            { s with serverTracking := false }
+        else s
+      if inLevelPlayers && shouldLoad && !afterRemoval.serverTracking then
+        if afterRemoval.clientHasPlot then
+          { afterRemoval with serverTracking := true, clientCrashed := true }
+        else
+          { afterRemoval with serverTracking := true, clientHasPlot := true }
+      else afterRemoval
+  | .respawnSameDim => s
+  | .changeDimOrLogout => { s with serverTracking := false, clientHasPlot := false }
+  | .subLevelRemoved =>
+      if s.serverTracking then
+        { s with serverTracking := false, clientHasPlot := false }
+      else s
+
+theorem stepPlotSync_preserves_inv (s : PlotSyncState) (e : PlotSyncEvent)
+    (hInv : PlotSyncInv s) (hValid : e.valid s) :
+    PlotSyncInv (stepPlotSync s e) := by
+  rcases s with ⟨st, ch, cr⟩
+  rcases hInv with ⟨hEq, hCr⟩
+  dsimp only at hEq hCr
+  subst hEq
+  subst hCr
+  cases e with
+  | tick inLvl online load =>
+    rcases hValid with ⟨hInImpl, hOffImpl⟩
+    cases st <;> cases inLvl <;> cases online <;> cases load <;> simp_all [PlotSyncInv, stepPlotSync]
+  | respawnSameDim =>
+    exact ⟨rfl, rfl⟩
+  | changeDimOrLogout =>
+    exact ⟨rfl, rfl⟩
+  | subLevelRemoved =>
+    cases st <;> simp [PlotSyncInv, stepPlotSync]
+
+def runPlotSync (s : PlotSyncState) : List PlotSyncEvent → PlotSyncState
+  | [] => s
+  | e :: es => runPlotSync (stepPlotSync s e) es
+
+def validPlotTrace (s : PlotSyncState) : List PlotSyncEvent → Prop
+  | [] => True
+  | e :: es => e.valid s ∧ validPlotTrace (stepPlotSync s e) es
+
+/-- Any valid trace starting from an empty plot never emits a duplicate `StartTracking`
+    and maintains `serverTracking = clientHasPlot` at every step. -/
+theorem runPlotSync_no_duplicate_start (events : List PlotSyncEvent)
+    (hTrace : validPlotTrace ⟨false, false, false⟩ events) :
+    PlotSyncInv (runPlotSync ⟨false, false, false⟩ events) := by
+  suffices h : ∀ s es, PlotSyncInv s → validPlotTrace s es → PlotSyncInv (runPlotSync s es) from
+    h ⟨false, false, false⟩ events ⟨rfl, rfl⟩ hTrace
+  intro s es
+  induction es generalizing s with
+  | nil =>
+    intro hInv _
+    exact hInv
+  | cons e rest ih =>
+    intro hInv hValid
+    rcases hValid with ⟨hHead, hTail⟩
+    exact ih (stepPlotSync s e) (stepPlotSync_preserves_inv s e hInv hHead) hTail
 
 end SableBetterTpsVerify.TrackingSinglePass

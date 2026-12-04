@@ -1,4 +1,4 @@
-// Formal-Spec: formal/SableBetterTpsVerify/TrackingSinglePass.lean sha256:93cbeb8ed72d815237864747c6c5fa93201bba5f5dd6ff2edefc9a29837f7fb7
+// Formal-Spec: formal/SableBetterTpsVerify/TrackingSinglePass.lean sha256:771ce8cee9a9b20fe5a2eb8419206c37ab9703edb2689a2e9d0df1c9fdbb96a7
 package com.moepus.sablebettertps.tracking;
 
 import dev.ryanhcode.sable.api.sublevel.SubLevelContainer;
@@ -107,15 +107,26 @@ public final class SubLevelTrackingEngine {
 
             var ships = container.getAllSubLevels();
             frame.ships = ships;
+            var server = level.getServer();
+            var playerList = server != null ? server.getPlayerList() : null;
             for (int i = 0; i < ships.size(); i++) {
                 var ship = (ServerSubLevel) ships.get(i);
                 if (ship.isRemoved()) continue;
                 var tracking = ship.getTrackingPlayers();
                 var pos = ship.logicalPose().position();
                 for (var it = tracking.iterator(); it.hasNext();) {
-                    var updates = framePlayers.get(it.next());
-                    if (updates == null) it.remove();
-                    else if (!access.sablebettertps$shouldLoad(updates.player, pos)) {
+                    UUID uuid = it.next();
+                    var updates = framePlayers.get(uuid);
+                    if (updates == null) {
+                        var online = playerList != null ? playerList.getPlayer(uuid) : null;
+                        if (online == null || online.hasDisconnected() || online.serverLevel() != level) {
+                            it.remove();
+                        } else if (!access.sablebettertps$shouldLoad(online, pos)) {
+                            frame.removals.add(online);
+                            frame.removals.add(ship);
+                            it.remove();
+                        }
+                    } else if (!access.sablebettertps$shouldLoad(updates.player, pos)) {
                         frame.removals.add(updates.player);
                         frame.removals.add(ship);
                         it.remove();
