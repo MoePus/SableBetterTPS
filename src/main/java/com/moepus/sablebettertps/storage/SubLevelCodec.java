@@ -20,6 +20,7 @@ import java.util.*;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.*;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -265,9 +266,13 @@ public final class SubLevelCodec {
                     if (entity.getBoolean("keepPacked")) {
                         if (!entity.equals(chunk.getBlockEntityNbt(pos))) throw new IllegalArgumentException("Lost packed block entity at " + pos);
                     } else {
+                        var typeId = ResourceLocation.tryParse(entity.getString("id"));
+                        var type = typeId == null ? null : BuiltInRegistries.BLOCK_ENTITY_TYPE.get(typeId);
+                        if (type == null || !type.isValid(chunk.getBlockState(pos))) continue;
                         var loaded = chunk.getBlockEntities().get(pos);
-                        if (loaded == null || !entity.getString("id").equals(BuiltInRegistries.BLOCK_ENTITY_TYPE
-                                .getKey(loaded.getType()).toString())) throw new IllegalArgumentException("Lost block entity at " + pos);
+                        if (loaded == null || loaded.getType() != type) {
+                            throw new IllegalArgumentException("Lost block entity at " + pos);
+                        }
                     }
                 }
             }
