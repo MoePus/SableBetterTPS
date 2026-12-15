@@ -40,6 +40,12 @@ public final class MixinPlugin implements IMixinConfigPlugin {
         if (mixinClassName.startsWith(MIXIN_PACKAGE + "ticket.")) {
             return MixinFeature.LIFECYCLE_GUARD.isEnabled(config);
         }
+        if (mixinClassName.startsWith(MIXIN_PACKAGE + "migration.")) {
+            if (mixinClassName.contains("Client") || mixinClassName.contains("Minecraft")) {
+                return classPresent.test("net.minecraft.client.Minecraft") && classPresent.test(targetClassName);
+            }
+            return classPresent.test(targetClassName);
+        }
         for (var feature : MixinFeature.values()) {
             if (mixinClassName.startsWith(feature.mixinPrefix)) {
                 return feature.isEnabled(config) && (feature != MixinFeature.NATIVE_RAPIER || isBundledNativeSupportedOnHost());

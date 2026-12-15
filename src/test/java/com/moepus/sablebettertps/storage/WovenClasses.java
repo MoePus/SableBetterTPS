@@ -61,6 +61,8 @@ public final class WovenClasses extends MixinServiceAbstract implements IClassPr
                             bytes = interceptForce(bytes);
                         if (n.equals("dev.ryanhcode.sable.sublevel.system.ticket.PhysicsChunkTicketManager"))
                             bytes = bridgeTicketAccessTransformers(bytes);
+                        if (n.equals("dev.ryanhcode.sable.sublevel.plot.PlotChunkHolder"))
+                            bytes = bridgePlotChunkHolderAccessTransformers(bytes);
                         var type = defineClass(n, bytes, 0, bytes.length);
                         if (resolve) resolveClass(type);
                         return type;
@@ -178,6 +180,43 @@ public final class WovenClasses extends MixinServiceAbstract implements IClassPr
         } catch (ReflectiveOperationException ex) {
             throw new RuntimeException(ex);
         }
+    }
+
+    public static void setChunkHolderField(net.minecraft.server.level.ChunkHolder holder, Object value, String name) {
+        try {
+            var f = net.minecraft.server.level.ChunkHolder.class.getDeclaredField(name);
+            f.setAccessible(true);
+            f.set(holder, value);
+        } catch (ReflectiveOperationException ex) {
+            throw new RuntimeException(ex);
+        }
+    }
+
+    private static byte[] bridgePlotChunkHolderAccessTransformers(byte[] bytes) {
+        var node = new ClassNode();
+        new ClassReader(bytes).accept(node, 0);
+        String owner = org.objectweb.asm.Type.getInternalName(WovenClasses.class);
+        for (var method : node.methods) {
+            for (var insn : method.instructions.toArray()) {
+                if (insn instanceof FieldInsnNode field && field.getOpcode() == Opcodes.PUTFIELD
+                        && (field.owner.equals("net/minecraft/server/level/ChunkHolder")
+                            || field.owner.equals("dev/ryanhcode/sable/sublevel/plot/PlotChunkHolder"))
+                        && (field.name.equals("tickingChunkFuture")
+                            || field.name.equals("entityTickingChunkFuture")
+                            || field.name.equals("fullChunkFuture")
+                            || field.name.equals("wasAccessibleSinceLastSave"))) {
+                    var replacement = new InsnList();
+                    replacement.add(new LdcInsnNode(field.name));
+                    replacement.add(new MethodInsnNode(Opcodes.INVOKESTATIC, owner, "setChunkHolderField",
+                            "(Lnet/minecraft/server/level/ChunkHolder;Ljava/lang/Object;Ljava/lang/String;)V", false));
+                    method.instructions.insertBefore(field, replacement);
+                    method.instructions.remove(field);
+                }
+            }
+        }
+        var writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        node.accept(writer);
+        return writer.toByteArray();
     }
 
     private static byte[] bridgeTicketAccessTransformers(byte[] bytes) {

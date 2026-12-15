@@ -1,0 +1,1509 @@
+package com.moepus.sablebettertps.migration.engine;
+
+import com.moepus.sablebettertps.api.migration.MigrationResult;
+import com.moepus.sablebettertps.api.migration.MigrationStatus;
+import com.moepus.sablebettertps.api.migration.PackRequest;
+import com.moepus.sablebettertps.api.migration.PlotDelta;
+import com.moepus.sablebettertps.api.migration.SableStructureApi;
+import com.moepus.sablebettertps.api.migration.StructureVisitor;
+import com.moepus.sablebettertps.api.migration.TeleportRequest;
+import com.moepus.sablebettertps.api.migration.UnpackRequest;
+import com.moepus.sablebettertps.migration.math.PlotDeltaCalculator;
+import com.moepus.sablebettertps.migration.nbt.PlotNbtRemapper;
+import com.moepus.sablebettertps.migration.vault.InFlightTransferWal;
+import com.moepus.sablebettertps.migration.vault.InFlightTransferWal.Operation;
+import com.moepus.sablebettertps.migration.vault.InFlightTransferWal.WalRecord;
+import com.moepus.sablebettertps.migration.vault.StructureArchiveCodec;
+import com.moepus.sablebettertps.migration.vault.StructureArchiveCodec.ArchivedSubLevel;
+import com.moepus.sablebettertps.migration.vault.StructureArchiveCodec.StructureArchive;
+import com.moepus.sablebettertps.migration.vault.StructureDirectorySavedData;
+import com.moepus.sablebettertps.migration.vault.StructureDirectorySavedData.DirectoryEntry;
+import com.moepus.sablebettertps.migration.vault.StructureVaultStore;
+import com.mojang.logging.LogUtils;
+import dev.ryanhcode.sable.SableConfig;
+import dev.ryanhcode.sable.api.physics.PhysicsPipeline;
+import dev.ryanhcode.sable.api.schematic.SubLevelSchematicSerializationContext;
+import dev.ryanhcode.sable.api.sublevel.ServerSubLevelContainer;
+import dev.ryanhcode.sable.api.sublevel.SubLevelContainer;
+import dev.ryanhcode.sable.api.sublevel.SubLevelObserver;
+import dev.ryanhcode.sable.api.sublevel.ticket.SubLevelLoadingTicket;
+import dev.ryanhcode.sable.companion.math.BoundingBox3dc;
+import dev.ryanhcode.sable.companion.math.Pose3d;
+import dev.ryanhcode.sable.companion.math.Pose3dc;
+import dev.ryanhcode.sable.sublevel.ServerSubLevel;
+import dev.ryanhcode.sable.sublevel.SubLevel;
+import dev.ryanhcode.sable.sublevel.plot.PlotChunkHolder;
+import dev.ryanhcode.sable.sublevel.storage.SubLevelOccupancySavedData;
+import dev.ryanhcode.sable.sublevel.storage.SubLevelRemovalReason;
+import dev.ryanhcode.sable.sublevel.system.SubLevelPhysicsSystem;
+import dev.ryanhcode.sable.util.SableNBTUtils;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Queue;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import net.minecraft.core.BlockPos;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.TicketType;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.storage.LevelResource;
+import org.jetbrains.annotations.Nullable;
+import org.joml.Quaterniond;
+import org.joml.Quaterniondc;
+import org.joml.Vector3d;
+import org.joml.Vector3dc;
+import org.slf4j.Logger;
+
+/**
+ * Core move-only structure migration, vault packing/unpacking, and lifecycle engine.
+ *
+ * <p>All mutating operations are enqueued with immediate in-flight mutual exclusion locks and
+ * executed serially at {@code ServerTickEvent.Post} outside any physics step.
+ */
+public final class StructureMigrationEngine implements SableStructureApi {
+    private static final Logger LOGGER = LogUtils.getLogger();
+    private static final int MAX_HYDRATION_TICKS = 40;
+    private static final int STABILIZATION_HOLD_TICKS = 3;
+    private static final double MAX_HOLD_LINEAR_SPEED = 40.0;
+    private static final int MIGRATION_TICKET_RADIUS = 3;
+    private static final TicketType<ChunkPos> MIGRATION_TICKET =
+            TicketType.create("sablebettertps_migration", Comparator.comparingLong(ChunkPos::toLong), 80);
+
+    private static volatile StructureMigrationEngine activeEngine;
+
+    private final MinecraftServer server;
+    private final StructureVaultStore vaultStore;
+    private final InFlightTransferWal wal;
+    private final ConnectivityResolver connectivityResolver = new ConnectivityResolver();
+    private final MigrationQueryImpl sharedQuery = new MigrationQueryImpl();
+
+    private final Object lock = new Object();
+    private final Set<UUID> inFlightSubLevels = new HashSet<>();
+    private final Set<UUID> inFlightArchives = new HashSet<>();
+    private final Queue<PendingTask> taskQueue = new ArrayDeque<>();
+    private final List<StabilizationHold> stabilizationHolds = new ArrayList<>();
+    private final Set<ServerLevel> observedLevels = Collections.newSetFromMap(new java.util.WeakHashMap<>());
+    private final Queue<PendingDirectoryRefresh> pendingDirectoryRefreshes = new ArrayDeque<>();
+
+    private @Nullable PendingTask currentTask;
+    private volatile boolean stopping;
+
+    private StructureMigrationEngine(MinecraftServer server, StructureVaultStore vaultStore, InFlightTransferWal wal) {
+        this.server = server;
+        this.vaultStore = vaultStore;
+        this.wal = wal;
+    }
+
+    public static @Nullable StructureMigrationEngine getActive() {
+        return activeEngine;
+    }
+
+    public static void onServerStarted(MinecraftServer server) {
+        try {
+            Path vaultDir = server.getWorldPath(LevelResource.ROOT).resolve("sable_vault");
+            StructureVaultStore store = StructureVaultStore.open(vaultDir);
+            InFlightTransferWal transferWal = InFlightTransferWal.openUnderVault(vaultDir);
+            var engine = new StructureMigrationEngine(server, store, transferWal);
+            engine.attachDirectoryObservers();
+            MigrationRecoveryOps.runStartupRecovery(server, store, transferWal);
+            activeEngine = engine;
+            SableStructureApi.register(engine);
+            LOGGER.info("Initialized StructureMigrationEngine with vault at {}", vaultDir);
+        } catch (IOException ex) {
+            LOGGER.error("Failed to initialize StructureMigrationEngine", ex);
+        }
+    }
+
+    public static void onServerStopping(MinecraftServer server) {
+        StructureMigrationEngine engine = activeEngine;
+        if (engine != null && engine.server == server) {
+            engine.stopping = true;
+            engine.failAllPending("Server shutting down");
+        }
+    }
+
+    public static void onServerStopped(MinecraftServer server) {
+        StructureMigrationEngine engine = activeEngine;
+        if (engine != null && engine.server == server) {
+            engine.stopping = true;
+            engine.failAllPending("Server stopped");
+            engine.stabilizationHolds.clear();
+            engine.observedLevels.clear();
+            engine.pendingDirectoryRefreshes.clear();
+            SableStructureApi.unregister(engine);
+            RapierConstraintRegistry.clearAll();
+            activeEngine = null;
+        }
+    }
+
+    public static void onLevelLoad(ServerLevel level) {
+        StructureMigrationEngine engine = activeEngine;
+        if (engine != null && engine.server == level.getServer()) {
+            engine.attachDirectoryObserver(level);
+        }
+    }
+
+    public static void onLevelSave(ServerLevel level) {
+        StructureMigrationEngine engine = activeEngine;
+        if (engine != null && engine.server == level.getServer()) {
+            engine.handleDimensionSaved(level);
+        }
+    }
+
+    public static void onServerPostTick() {
+        StructureMigrationEngine engine = activeEngine;
+        if (engine != null) {
+            engine.tickPost();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Public SableStructureApi implementation
+    // -------------------------------------------------------------------------
+
+    @Override
+    public CompletableFuture<MigrationResult> teleport(TeleportRequest request) {
+        Objects.requireNonNull(request, "request");
+        return enqueueSubLevelTask(request.subLevelId(), future -> new TeleportTask(request, future));
+    }
+
+    @Override
+    public CompletableFuture<MigrationResult> pack(PackRequest request) {
+        Objects.requireNonNull(request, "request");
+        return enqueueSubLevelTask(request.subLevelId(), future -> new PackTask(request, future));
+    }
+
+    @Override
+    public CompletableFuture<MigrationResult> unpack(UnpackRequest request) {
+        Objects.requireNonNull(request, "request");
+        var future = new CompletableFuture<MigrationResult>();
+        if (stopping) {
+            future.complete(MigrationResult.failure(
+                    MigrationStatus.PREFLIGHT_FAILED, "Server is shutting down"));
+            return future;
+        }
+        synchronized (lock) {
+            if (stopping) {
+                future.complete(MigrationResult.failure(
+                        MigrationStatus.PREFLIGHT_FAILED, "Server is shutting down"));
+                return future;
+            }
+            if (!inFlightArchives.add(request.archiveId())) {
+                future.complete(MigrationResult.failure(
+                        MigrationStatus.ALREADY_IN_FLIGHT,
+                        "Archive is already being unpacked"));
+                return future;
+            }
+            var task = new UnpackTask(request, future);
+            task.lockedArchives.add(request.archiveId());
+            taskQueue.add(task);
+        }
+        return future;
+    }
+
+    @Override
+    public CompletableFuture<MigrationResult> delete(ResourceKey<Level> dimension, UUID subLevelId) {
+        Objects.requireNonNull(dimension, "dimension");
+        Objects.requireNonNull(subLevelId, "subLevelId");
+        return enqueueSubLevelTask(subLevelId, future -> new DeleteTask(dimension, subLevelId, future));
+    }
+
+    private CompletableFuture<MigrationResult> enqueueSubLevelTask(
+            UUID subLevelId,
+            java.util.function.Function<CompletableFuture<MigrationResult>, PendingTask> factory
+    ) {
+        var future = new CompletableFuture<MigrationResult>();
+        if (stopping) {
+            future.complete(MigrationResult.failure(
+                    MigrationStatus.PREFLIGHT_FAILED, "Server is shutting down", subLevelId, null));
+            return future;
+        }
+        synchronized (lock) {
+            if (stopping) {
+                future.complete(MigrationResult.failure(
+                        MigrationStatus.PREFLIGHT_FAILED, "Server is shutting down", subLevelId, null));
+                return future;
+            }
+            if (!inFlightSubLevels.add(subLevelId)) {
+                future.complete(MigrationResult.failure(
+                        MigrationStatus.ALREADY_IN_FLIGHT,
+                        "Sub-level is already participating in an active migration",
+                        subLevelId,
+                        null));
+                return future;
+            }
+            PendingTask task = factory.apply(future);
+            task.lockedSubLevels.add(subLevelId);
+            taskQueue.add(task);
+        }
+        return future;
+    }
+
+    @Override
+    public boolean hasAnyStoredStructures(ResourceKey<Level> dimension) {
+        Objects.requireNonNull(dimension, "dimension");
+        return StructureDirectorySavedData.getOrCreate(server).hasAnyStoredStructures(dimension);
+    }
+
+    @Override
+    public void forEachStructure(ResourceKey<Level> dimension, StructureVisitor visitor) {
+        Objects.requireNonNull(dimension, "dimension");
+        Objects.requireNonNull(visitor, "visitor");
+        StructureDirectorySavedData.getOrCreate(server).forEachStructure(dimension, visitor);
+    }
+
+    // -------------------------------------------------------------------------
+    // Frame-end serial commit barrier & stabilization holds
+    // -------------------------------------------------------------------------
+
+    private void tickPost() {
+        if (stopping || SubLevelPhysicsSystem.IN_PHYSICS_STEP || SubLevelPhysicsSystem.currentlySteppingSystem != null) {
+            return;
+        }
+        drainPendingDirectoryRefreshes();
+        tickStabilizationHolds();
+
+        if (currentTask == null) {
+            synchronized (lock) {
+                currentTask = taskQueue.poll();
+            }
+        }
+        if (currentTask == null) {
+            return;
+        }
+
+        boolean done = false;
+        try {
+            done = currentTask.step(this);
+        } catch (Throwable ex) {
+            LOGGER.error("Unhandled exception in migration task", ex);
+            currentTask.complete(MigrationResult.failure(MigrationStatus.INTERNAL_ERROR, ex.getMessage()));
+            done = true;
+        }
+        if (done) {
+            PendingTask finished = currentTask;
+            currentTask = null;
+            finished.releaseTickets();
+            releaseLocks(finished);
+        }
+    }
+
+    private void tickStabilizationHolds() {
+        if (stabilizationHolds.isEmpty()) {
+            return;
+        }
+        Iterator<StabilizationHold> it = stabilizationHolds.iterator();
+        Vector3d lin = new Vector3d();
+        Vector3d ang = new Vector3d();
+        while (it.hasNext()) {
+            StabilizationHold hold = it.next();
+            hold.remainingTicks--;
+            ServerSubLevelContainer container = SubLevelContainer.getContainer(hold.level);
+            SubLevel raw = container != null ? container.getSubLevel(hold.subLevelId) : null;
+            if (raw instanceof ServerSubLevel sub && !sub.isRemoved()) {
+                PhysicsPipeline pipeline = container.physicsSystem().getPipeline();
+                if (ChunkSectionMigrator.readMotion(sub, lin, ang)
+                        && lin.lengthSquared() > MAX_HOLD_LINEAR_SPEED * MAX_HOLD_LINEAR_SPEED) {
+                    lin.normalize(MAX_HOLD_LINEAR_SPEED);
+                    pipeline.resetVelocity(sub);
+                    pipeline.addLinearAndAngularVelocity(sub, lin, ang);
+                }
+            }
+            if (hold.remainingTicks <= 0) {
+                it.remove();
+            }
+        }
+    }
+
+    private void registerStabilizationHold(ServerLevel level, UUID subLevelId) {
+        stabilizationHolds.add(new StabilizationHold(level, subLevelId, STABILIZATION_HOLD_TICKS));
+    }
+
+    private void releaseLocks(PendingTask task) {
+        synchronized (lock) {
+            inFlightSubLevels.removeAll(task.lockedSubLevels);
+            inFlightArchives.removeAll(task.lockedArchives);
+        }
+    }
+
+    private boolean tryLockAdditionalSubLevels(PendingTask task, Iterable<UUID> ids) {
+        synchronized (lock) {
+            for (UUID id : ids) {
+                if (!task.lockedSubLevels.contains(id) && inFlightSubLevels.contains(id)) {
+                    return false;
+                }
+            }
+            for (UUID id : ids) {
+                if (task.lockedSubLevels.add(id)) {
+                    inFlightSubLevels.add(id);
+                }
+            }
+            return true;
+        }
+    }
+
+    private void failAllPending(String reason) {
+        List<PendingTask> drained = new ArrayList<>();
+        synchronized (lock) {
+            if (currentTask != null) {
+                drained.add(currentTask);
+                currentTask = null;
+            }
+            drained.addAll(taskQueue);
+            taskQueue.clear();
+            inFlightSubLevels.clear();
+            inFlightArchives.clear();
+        }
+        for (PendingTask task : drained) {
+            task.releaseTickets();
+            task.complete(MigrationResult.failure(MigrationStatus.INTERNAL_ERROR, reason));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Directory synchronization & checkpoint/startup WAL recovery
+    // -------------------------------------------------------------------------
+
+    private void attachDirectoryObservers() {
+        for (ServerLevel level : server.getAllLevels()) {
+            attachDirectoryObserver(level);
+        }
+    }
+
+    private void attachDirectoryObserver(ServerLevel level) {
+        if (!observedLevels.add(level)) {
+            return;
+        }
+        ServerSubLevelContainer container = SubLevelContainer.getContainer(level);
+        if (container == null) {
+            return;
+        }
+        StructureDirectorySavedData dir = StructureDirectorySavedData.getOrCreate(server);
+        for (ServerSubLevel existing : container.getAllSubLevels()) {
+            if (!existing.isRemoved()) {
+                upsertDirectoryEntry(dir, level, existing, null);
+            }
+        }
+        container.addObserver(new SubLevelObserver() {
+            @Override
+            public void onSubLevelAdded(SubLevel subLevel) {
+                if (subLevel instanceof ServerSubLevel serverSub) {
+                    upsertDirectoryEntry(StructureDirectorySavedData.getOrCreate(server), level, serverSub, null);
+                    pendingDirectoryRefreshes.add(new PendingDirectoryRefresh(level, serverSub.getUniqueId()));
+                }
+            }
+
+            @Override
+            public void onSubLevelRemoved(SubLevel subLevel, SubLevelRemovalReason reason) {
+                StructureDirectorySavedData data = StructureDirectorySavedData.getOrCreate(server);
+                if (reason == SubLevelRemovalReason.REMOVED) {
+                    data.remove(subLevel.getUniqueId());
+                } else {
+                    if (subLevel instanceof ServerSubLevel serverSub) {
+                        upsertDirectoryEntry(data, level, serverSub, null);
+                    }
+                    data.setLoaded(subLevel.getUniqueId(), false);
+                }
+            }
+        });
+    }
+
+    private void drainPendingDirectoryRefreshes() {
+        if (pendingDirectoryRefreshes.isEmpty()) {
+            return;
+        }
+        StructureDirectorySavedData dir = StructureDirectorySavedData.getOrCreate(server);
+        PendingDirectoryRefresh refresh;
+        while ((refresh = pendingDirectoryRefreshes.poll()) != null) {
+            ServerSubLevelContainer container = SubLevelContainer.getContainer(refresh.level());
+            if (container == null) {
+                continue;
+            }
+            SubLevel raw = container.getSubLevel(refresh.subLevelId());
+            if (raw instanceof ServerSubLevel sub && !sub.isRemoved()) {
+                upsertDirectoryEntry(dir, refresh.level(), sub, null);
+            }
+        }
+    }
+
+    static void upsertDirectoryEntry(
+            StructureDirectorySavedData dir,
+            ServerLevel level,
+            ServerSubLevel sub,
+            @Nullable List<UUID> connectedUuidsOverride
+    ) {
+        DirectoryEntry prev = dir.get(sub.getUniqueId());
+        List<UUID> effectiveConnected = connectedUuidsOverride != null
+                ? connectedUuidsOverride
+                : (prev != null ? prev.explicitConnectedUuids() : List.of());
+
+        Pose3d pose = sub.logicalPose();
+        BoundingBox3dc b = sub.boundingBox();
+        int blocks = ChunkSectionMigrator.measureOccupiedSections(sub).blockCount();
+        boolean preservePrevMetadata = blocks == 0
+                && prev != null
+                && prev.dimension().equals(level.dimension())
+                && prev.blockCount() > 0;
+
+        double minX = preservePrevMetadata ? prev.minX() : (b != null ? b.minX() : pose.position().x());
+        double minY = preservePrevMetadata ? prev.minY() : (b != null ? b.minY() : pose.position().y());
+        double minZ = preservePrevMetadata ? prev.minZ() : (b != null ? b.minZ() : pose.position().z());
+        double maxX = preservePrevMetadata ? prev.maxX() : (b != null ? b.maxX() : pose.position().x());
+        double maxY = preservePrevMetadata ? prev.maxY() : (b != null ? b.maxY() : pose.position().y());
+        double maxZ = preservePrevMetadata ? prev.maxZ() : (b != null ? b.maxZ() : pose.position().z());
+        int effectiveBlocks = preservePrevMetadata ? prev.blockCount() : blocks;
+        String effectiveName = sub.getName() != null
+                ? sub.getName()
+                : (preservePrevMetadata ? prev.displayName() : null);
+
+        dir.upsert(new DirectoryEntry(
+                sub.getUniqueId(),
+                level.dimension(),
+                pose.position().x(),
+                pose.position().y(),
+                pose.position().z(),
+                minX, minY, minZ,
+                maxX, maxY, maxZ,
+                effectiveName,
+                effectiveBlocks,
+                true,
+                effectiveConnected
+        ));
+    }
+
+    private void handleDimensionSaved(ServerLevel level) {
+        ServerSubLevelContainer container = SubLevelContainer.getContainer(level);
+        if (container != null) {
+            StructureDirectorySavedData dir = StructureDirectorySavedData.getOrCreate(server);
+            for (ServerSubLevel live : container.getAllSubLevels()) {
+                if (!live.isRemoved()) {
+                    upsertDirectoryEntry(dir, level, live, null);
+                }
+            }
+        }
+        String dimId = level.dimension().location().toString();
+        try {
+            List<WalRecord> completed = wal.onDimensionSaved(dimId);
+            for (WalRecord rec : completed) {
+                if (rec.operation() == Operation.UNPACK && rec.archiveId() != null) {
+                    vaultStore.finalizeUnlinked(rec.archiveId());
+                }
+            }
+        } catch (IOException ex) {
+            LOGGER.error("Failed finalizing WAL/vault checkpoint on save of {}", dimId, ex);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared validation, plot allocation & group lookup helpers
+    // -------------------------------------------------------------------------
+
+    private static @Nullable MigrationResult validateTargetPosition(
+            ServerLevel dstLevel,
+            Vector3dc targetPos,
+            @Nullable UUID primaryId
+    ) {
+        if (!dstLevel.getWorldBorder().isWithinBounds(targetPos.x(), targetPos.z())) {
+            return MigrationResult.failure(
+                    MigrationStatus.OUT_OF_WORLD_BORDER,
+                    "Target position is outside destination world border",
+                    primaryId,
+                    BlockPos.containing(targetPos.x(), targetPos.y(), targetPos.z()));
+        }
+        double removeMin = SableConfig.SUB_LEVEL_REMOVE_MIN.getAsDouble();
+        double removeMax = SableConfig.SUB_LEVEL_REMOVE_MAX.getAsDouble();
+        if (targetPos.y() <= removeMin || targetPos.y() >= removeMax) {
+            return MigrationResult.failure(
+                    MigrationStatus.OUT_OF_WORLD_BORDER,
+                    "Target Y=" + targetPos.y() + " is outside valid vertical range (" + removeMin + ", " + removeMax + ")",
+                    primaryId,
+                    BlockPos.containing(targetPos.x(), targetPos.y(), targetPos.z()));
+        }
+        return null;
+    }
+
+    private static List<int[]> findFreePlots(ServerSubLevelContainer dstContainer, int required) {
+        BitSet occupancy = dstContainer.getOccupancy();
+        int side = 1 << dstContainer.getLogSideLength();
+        int total = side * side;
+        var result = new ArrayList<int[]>(required);
+        int idx = occupancy.nextClearBit(0);
+        while (idx >= 0 && idx < total && result.size() < required) {
+            int plotX = idx % side;
+            int plotZ = idx / side;
+            if (dstContainer.getSubLevel(plotX, plotZ) == null) {
+                result.add(new int[]{plotX, plotZ});
+            }
+            idx = occupancy.nextClearBit(idx + 1);
+        }
+        return result;
+    }
+
+    private static PlotNbtRemapper.PlotLookup buildGroupLookup(
+            int[] srcRelPlotX,
+            int[] srcRelPlotZ,
+            List<PlotDelta> deltas
+    ) {
+        var map = new Long2ObjectOpenHashMap<PlotDelta>(deltas.size());
+        for (int i = 0; i < deltas.size(); i++) {
+            long key = packPlotKey(srcRelPlotX[i], srcRelPlotZ[i]);
+            map.put(key, deltas.get(i));
+        }
+        return (relX, relZ) -> map.get(packPlotKey(relX, relZ));
+    }
+
+    private static long packPlotKey(int relPlotX, int relPlotZ) {
+        return (((long) relPlotX) << 32) | (relPlotZ & 0xFFFF_FFFFL);
+    }
+
+    private static Map<UUID, SubLevelSchematicSerializationContext.SchematicMapping> buildGroupSchematicMappings(
+            List<UUID> uuids,
+            List<PlotDelta> deltas,
+            List<Pose3dc> oldPoses,
+            Pose3dc rootOldPose,
+            Vector3dc rootTargetPos,
+            Quaterniondc deltaRot
+    ) {
+        var mappings = new HashMap<UUID, SubLevelSchematicSerializationContext.SchematicMapping>(uuids.size());
+        for (int i = 0; i < uuids.size(); i++) {
+            UUID id = uuids.get(i);
+            PlotDelta delta = deltas.get(i);
+            Pose3dc oldPose = oldPoses.get(i);
+            Vector3d targetPos = new Vector3d(oldPose.position()).sub(rootOldPose.position());
+            deltaRot.transform(targetPos);
+            targetPos.add(rootTargetPos);
+            Quaterniond targetOri = new Quaterniond(deltaRot).mul(oldPose.orientation()).normalize();
+            it.unimi.dsi.fastutil.Function<BlockPos, BlockPos> transform =
+                    obj -> obj instanceof BlockPos pos ? delta.translate(pos) : null;
+            mappings.put(id, new SubLevelSchematicSerializationContext.SchematicMapping(
+                    targetPos, targetOri, id, transform));
+        }
+        return mappings;
+    }
+
+    private static boolean areAllPlotEntitiesLoaded(ServerLevel level, List<ServerSubLevel> component) {
+        for (ServerSubLevel sub : component) {
+            for (PlotChunkHolder holder : sub.getPlot().getLoadedChunks()) {
+                var chunk = holder.getChunk();
+                if (chunk != null && !level.areEntitiesLoaded(chunk.getPos().toLong())) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean promoteUnloadedMembers(
+            ServerLevel level,
+            ServerSubLevelContainer container,
+            List<UUID> unloadedIds
+    ) {
+        boolean promotedAny = false;
+        for (UUID id : unloadedIds) {
+            if (MigrationRecoveryOps.tryLoadUnloadedSubLevel(server, level, container, id)) {
+                promotedAny = true;
+            }
+        }
+        return promotedAny;
+    }
+
+    private static void computeRelativeTargetPose(
+            Pose3dc rootOldPose,
+            Pose3dc memberOldPose,
+            Vector3dc rootTargetPos,
+            Quaterniondc deltaRot,
+            Vector3d outPos,
+            Quaterniond outOri
+    ) {
+        outPos.set(memberOldPose.position()).sub(rootOldPose.position());
+        deltaRot.transform(outPos);
+        outPos.add(rootTargetPos);
+
+        outOri.set(deltaRot).mul(memberOldPose.orientation()).normalize();
+    }
+
+    private record PendingDirectoryRefresh(ServerLevel level, UUID subLevelId) {}
+
+    private static final class StabilizationHold {
+        final ServerLevel level;
+        final UUID subLevelId;
+        int remainingTicks;
+
+        StabilizationHold(ServerLevel level, UUID subLevelId, int remainingTicks) {
+            this.level = level;
+            this.subLevelId = subLevelId;
+            this.remainingTicks = remainingTicks;
+        }
+    }
+
+    private abstract static class PendingTask {
+        final CompletableFuture<MigrationResult> future;
+        final Set<UUID> lockedSubLevels = new HashSet<>();
+        final Set<UUID> lockedArchives = new HashSet<>();
+        final List<TicketHold> tickets = new ArrayList<>();
+        int hydrationTicks;
+
+        PendingTask(CompletableFuture<MigrationResult> future) {
+            this.future = future;
+        }
+
+        abstract boolean step(StructureMigrationEngine engine);
+
+        void complete(MigrationResult result) {
+            future.complete(result);
+        }
+
+        void addDestinationTicket(ServerLevel level, ChunkPos center) {
+            for (TicketHold hold : tickets) {
+                if (hold.level == level && hold.chunkPos.equals(center)) {
+                    // Renew ticket periodically during multi-tick hydration
+                    if (hydrationTicks > 0 && hydrationTicks % 20 == 0) {
+                        level.getChunkSource().addRegionTicket(MIGRATION_TICKET, center, MIGRATION_TICKET_RADIUS, center);
+                    }
+                    return;
+                }
+            }
+            level.getChunkSource().addRegionTicket(MIGRATION_TICKET, center, MIGRATION_TICKET_RADIUS, center);
+            tickets.add(new TicketHold(level, center));
+        }
+
+        boolean isDestinationTicking(ServerLevel level, ChunkPos center) {
+            return level.isPositionEntityTicking(center.getWorldPosition());
+        }
+
+        void releaseTickets() {
+            for (TicketHold hold : tickets) {
+                hold.level.getChunkSource().removeRegionTicket(MIGRATION_TICKET, hold.chunkPos, MIGRATION_TICKET_RADIUS, hold.chunkPos);
+            }
+            tickets.clear();
+        }
+
+        private record TicketHold(ServerLevel level, ChunkPos chunkPos) {}
+    }
+
+    // -------------------------------------------------------------------------
+    // Teleport Task (same-dimension fast path & cross-dimension transaction)
+    // -------------------------------------------------------------------------
+
+    private static final class TeleportTask extends PendingTask {
+        final TeleportRequest request;
+
+        TeleportTask(TeleportRequest request, CompletableFuture<MigrationResult> future) {
+            super(future);
+            this.request = request;
+        }
+
+        @Override
+        boolean step(StructureMigrationEngine engine) {
+            ServerLevel srcLevel = engine.server.getLevel(request.sourceDimension());
+            ServerLevel dstLevel = engine.server.getLevel(request.targetDimension());
+            if (srcLevel == null || dstLevel == null) {
+                complete(MigrationResult.failure(MigrationStatus.INVALID_REQUEST, "Unknown source or target dimension",
+                        request.subLevelId(), null));
+                return true;
+            }
+            ServerSubLevelContainer srcContainer = SubLevelContainer.getContainer(srcLevel);
+            ServerSubLevelContainer dstContainer = SubLevelContainer.getContainer(dstLevel);
+            if (srcContainer == null || dstContainer == null) {
+                complete(MigrationResult.failure(MigrationStatus.PREFLIGHT_FAILED, "SubLevelContainer unavailable",
+                        request.subLevelId(), null));
+                return true;
+            }
+
+            // Preflight and hydration
+            MigrationResult posErr = validateTargetPosition(dstLevel, request.targetPosition(), request.subLevelId());
+            if (posErr != null) {
+                complete(posErr);
+                return true;
+            }
+
+            ChunkPos dstChunk = new ChunkPos(BlockPos.containing(
+                    request.targetPosition().x(), request.targetPosition().y(), request.targetPosition().z()));
+            addDestinationTicket(dstLevel, dstChunk);
+
+            ConnectivityResolver.Resolution resolution = engine.connectivityResolver.resolve(
+                    srcLevel, request.subLevelId(), request.includeConnected(), request.tetherPolicy(), engine.sharedQuery);
+
+            if (!resolution.unloadedMemberIds().isEmpty()) {
+                boolean promoted = engine.promoteUnloadedMembers(srcLevel, srcContainer, resolution.unloadedMemberIds());
+                if (promoted && hydrationTicks++ < MAX_HYDRATION_TICKS) {
+                    return false;
+                }
+                complete(MigrationResult.failure(MigrationStatus.NOT_FOUND,
+                        "One or more sub-levels could not be loaded: " + resolution.unloadedMemberIds(),
+                        request.subLevelId(), null));
+                return true;
+            }
+
+            if (!engine.tryLockAdditionalSubLevels(this, resolution.componentIds())) {
+                complete(MigrationResult.failure(MigrationStatus.ALREADY_IN_FLIGHT,
+                        "Connected sub-level is already in flight", request.subLevelId(), null));
+                return true;
+            }
+
+            if (resolution.hasRigidWorldAnchor()) {
+                complete(MigrationResult.failure(MigrationStatus.RIGID_WORLD_ANCHOR,
+                        "Structure is rigidly anchored to world terrain",
+                        request.subLevelId(), resolution.rigidWorldAnchorPos()));
+                return true;
+            }
+            if (resolution.hasBlockingTether()) {
+                complete(MigrationResult.failure(MigrationStatus.EXTERNAL_TETHER_BLOCKED,
+                        "Structure has an external detachable tether",
+                        request.subLevelId(), resolution.blockingTetherPos()));
+                return true;
+            }
+
+            var component = new ArrayList<ServerSubLevel>(resolution.componentIds().size());
+            for (UUID id : resolution.componentIds()) {
+                SubLevel raw = srcContainer.getSubLevel(id);
+                if (!(raw instanceof ServerSubLevel sub) || sub.isRemoved()) {
+                    complete(MigrationResult.failure(MigrationStatus.NOT_FOUND, "Sub-level disappeared during preflight: " + id,
+                            request.subLevelId(), null));
+                    return true;
+                }
+                component.add(sub);
+            }
+
+            if (!areAllPlotEntitiesLoaded(srcLevel, component) || !isDestinationTicking(dstLevel, dstChunk)) {
+                if (hydrationTicks++ < MAX_HYDRATION_TICKS) {
+                    return false;
+                }
+                String reason = !areAllPlotEntitiesLoaded(srcLevel, component)
+                        ? "Timed out waiting for plot chunk entities to load"
+                        : "Timed out waiting for destination chunks to become ticking";
+                complete(MigrationResult.failure(MigrationStatus.PREFLIGHT_FAILED, reason, request.subLevelId(), null));
+                return true;
+            }
+
+            ServerSubLevel rootSub = component.get(0);
+            Pose3d rootOldPose = new Pose3d(rootSub.logicalPose());
+            Quaterniond rootTargetOri = request.targetOrientation() != null
+                    ? new Quaterniond(request.targetOrientation()).normalize()
+                    : new Quaterniond(rootOldPose.orientation()).normalize();
+            Quaterniond deltaRot = new Quaterniond(rootTargetOri)
+                    .mul(new Quaterniond(rootOldPose.orientation()).invert())
+                    .normalize();
+
+            if (srcLevel == dstLevel) {
+                return executeSameDimensionFastPath(engine, srcLevel, srcContainer, component, resolution,
+                        rootOldPose, deltaRot);
+            }
+
+            return executeCrossDimensionTeleport(engine, srcLevel, dstLevel, srcContainer, dstContainer,
+                    component, resolution, rootOldPose, deltaRot);
+        }
+
+        private boolean executeSameDimensionFastPath(
+                StructureMigrationEngine engine,
+                ServerLevel level,
+                ServerSubLevelContainer container,
+                List<ServerSubLevel> component,
+                ConnectivityResolver.Resolution resolution,
+                Pose3d rootOldPose,
+                Quaterniond deltaRot
+        ) {
+            EntityMigrationPipeline.WorldEntityPlan entityPlan = request.includeWorldEntities()
+                    ? EntityMigrationPipeline.planWorldEntities(level, component)
+                    : EntityMigrationPipeline.WorldEntityPlan.EMPTY;
+
+            for (ConnectivityResolver.SeverableTether tether : resolution.tethersToSever()) {
+                tether.sever(level);
+            }
+
+            var oldPosesById = new HashMap<UUID, Pose3d>(component.size());
+            var newSubsById = new HashMap<UUID, ServerSubLevel>(component.size());
+            PhysicsPipeline pipeline = container.physicsSystem().getPipeline();
+            StructureDirectorySavedData dir = StructureDirectorySavedData.getOrCreate(engine.server);
+            List<UUID> connectedIds = new ArrayList<>(resolution.componentIds());
+
+            Vector3d memberTargetPos = new Vector3d();
+            Quaterniond memberTargetOri = new Quaterniond();
+            Vector3d linVel = new Vector3d();
+            Vector3d angVel = new Vector3d();
+
+            for (ServerSubLevel sub : component) {
+                Pose3d oldPose = new Pose3d(sub.logicalPose());
+                oldPosesById.put(sub.getUniqueId(), oldPose);
+                newSubsById.put(sub.getUniqueId(), sub);
+
+                computeRelativeTargetPose(rootOldPose, oldPose, request.targetPosition(), deltaRot,
+                        memberTargetPos, memberTargetOri);
+
+                boolean hasMotion = ChunkSectionMigrator.readMotion(sub, linVel, angVel);
+                if (hasMotion) {
+                    deltaRot.transform(linVel);
+                    deltaRot.transform(angVel);
+                }
+
+                sub.logicalPose().position().set(memberTargetPos);
+                sub.logicalPose().orientation().set(memberTargetOri);
+                pipeline.teleport(sub, memberTargetPos, memberTargetOri);
+                sub.updateLastPose();
+                if (hasMotion && linVel.isFinite() && angVel.isFinite()) {
+                    pipeline.resetVelocity(sub);
+                    pipeline.addLinearAndAngularVelocity(sub, linVel, angVel);
+                }
+                pipeline.wakeUp(sub);
+                sub.updateBoundingBox();
+                sub.forceUpdateGlobalBounds();
+                engine.registerStabilizationHold(level, sub.getUniqueId());
+                upsertDirectoryEntry(dir, level, sub, connectedIds);
+            }
+
+            int movedEntities = EntityMigrationPipeline.migrateWorldEntities(
+                    level, level, entityPlan, oldPosesById, newSubsById, Map.of(), null, Map.of());
+            complete(MigrationResult.success(request.subLevelId(), null, component.size(), movedEntities));
+            return true;
+        }
+
+        private boolean executeCrossDimensionTeleport(
+                StructureMigrationEngine engine,
+                ServerLevel srcLevel,
+                ServerLevel dstLevel,
+                ServerSubLevelContainer srcContainer,
+                ServerSubLevelContainer dstContainer,
+                List<ServerSubLevel> component,
+                ConnectivityResolver.Resolution resolution,
+                Pose3d rootOldPose,
+                Quaterniond deltaRot
+        ) {
+            List<int[]> freePlots = findFreePlots(dstContainer, component.size());
+            if (freePlots.size() < component.size()) {
+                complete(MigrationResult.failure(MigrationStatus.NO_FREE_PLOT,
+                        "Destination dimension has insufficient free plot slots (needed " + component.size() + ")",
+                        request.subLevelId(), null));
+                return true;
+            }
+
+            int count = component.size();
+            var deltas = new ArrayList<PlotDelta>(count);
+            var deltasById = new HashMap<UUID, PlotDelta>(count);
+            int[] srcRelXs = new int[count];
+            int[] srcRelZs = new int[count];
+
+            for (int i = 0; i < count; i++) {
+                ServerSubLevel sub = component.get(i);
+                int srcRelX = ChunkSectionMigrator.relativePlotX(srcContainer, sub.getPlot());
+                int srcRelZ = ChunkSectionMigrator.relativePlotZ(srcContainer, sub.getPlot());
+                srcRelXs[i] = srcRelX;
+                srcRelZs[i] = srcRelZ;
+
+                ChunkSectionMigrator.SectionRange range = ChunkSectionMigrator.measureOccupiedSections(sub);
+                int minSec = range.isEmpty() ? srcLevel.getMinSection() : range.minSectionY();
+                int maxSec = range.isEmpty() ? minSec : range.maxSectionY();
+                int[] dstPlot = freePlots.get(i);
+                PlotDeltaCalculator.Result calc = PlotDeltaCalculator.calculate(
+                        srcRelX, srcRelZ, minSec, maxSec, dstPlot[0], dstPlot[1], dstLevel);
+                if (calc instanceof PlotDeltaCalculator.Result.HeightExceeded exceeded) {
+                    complete(MigrationResult.failure(MigrationStatus.HEIGHT_EXCEEDED,
+                            "Structure requires " + exceeded.requiredSections() + " sections, destination allows " + exceeded.availableSections(),
+                            sub.getUniqueId(), null));
+                    return true;
+                }
+                PlotDelta delta = calc.deltaOrNull();
+                deltas.add(delta);
+                deltasById.put(sub.getUniqueId(), delta);
+            }
+
+            // Plan world accompanying entities BEFORE capturing snapshots (protecting against contraption save hooks)
+            EntityMigrationPipeline.WorldEntityPlan entityPlan = request.includeWorldEntities()
+                    ? EntityMigrationPipeline.planWorldEntities(srcLevel, component)
+                    : EntityMigrationPipeline.WorldEntityPlan.EMPTY;
+
+            // Capture source state
+            List<UUID> componentIds = new ArrayList<>(resolution.componentIds());
+            var snapshots = new ArrayList<ChunkSectionMigrator.LiveSubLevelSnapshot>(count);
+            var oldPosesById = new HashMap<UUID, Pose3d>(count);
+            var oldPoseList = new ArrayList<Pose3dc>(count);
+            for (ServerSubLevel sub : component) {
+                Pose3d oldPose = new Pose3d(sub.logicalPose());
+                oldPosesById.put(sub.getUniqueId(), oldPose);
+                oldPoseList.add(oldPose);
+                snapshots.add(ChunkSectionMigrator.captureLiveSnapshot(
+                        srcLevel, srcContainer, sub, componentIds, engine.sharedQuery));
+            }
+
+            PlotNbtRemapper.PlotLookup groupLookup = buildGroupLookup(srcRelXs, srcRelZs, deltas);
+            Map<UUID, SubLevelSchematicSerializationContext.SchematicMapping> groupMappings =
+                    buildGroupSchematicMappings(componentIds, deltas, oldPoseList, rootOldPose, request.targetPosition(), deltaRot);
+
+            UUID txId = UUID.randomUUID();
+            try {
+                engine.wal.beginStaging(
+                        txId,
+                        Operation.TELEPORT,
+                        srcLevel.dimension().location().toString(),
+                        dstLevel.dimension().location().toString(),
+                        null,
+                        componentIds
+                );
+            } catch (IOException ex) {
+                complete(MigrationResult.failure(MigrationStatus.PREFLIGHT_FAILED, "Failed writing WAL: " + ex.getMessage(),
+                        request.subLevelId(), null));
+                return true;
+            }
+
+            // Target staging
+            var stagedSubs = new ArrayList<ServerSubLevel>(count);
+            var spawnedResidents = new ArrayList<Entity>();
+            var newSubsById = new HashMap<UUID, ServerSubLevel>(count);
+
+            try {
+                for (int i = 0; i < snapshots.size(); i++) {
+                    ChunkSectionMigrator.LiveSubLevelSnapshot snap = snapshots.get(i);
+                    int[] dstPlot = freePlots.get(i);
+                    PlotDelta delta = deltas.get(i);
+                    ServerSubLevel staged = ChunkSectionMigrator.stageFromLiveSnapshot(
+                            dstLevel, dstContainer, dstPlot[0], dstPlot[1], delta, groupLookup, groupMappings,
+                            snap, rootOldPose, request.targetPosition(), deltaRot);
+                    stagedSubs.add(staged);
+                    newSubsById.put(staged.getUniqueId(), staged);
+                }
+
+                // Materialize plot-resident entities only after all sub-levels are staged
+                for (int i = 0; i < snapshots.size(); i++) {
+                    spawnedResidents.addAll(EntityMigrationPipeline.spawnPlotResidents(
+                            dstLevel, snapshots.get(i).plotResidents(), deltas.get(i), groupLookup));
+                }
+            } catch (Throwable ex) {
+                LOGGER.error("Target staging failed for teleport {}, rolling back", request.subLevelId(), ex);
+                for (Entity spawned : spawnedResidents) {
+                    if (!spawned.isRemoved()) {
+                        spawned.discard();
+                    }
+                }
+                for (int i = stagedSubs.size() - 1; i >= 0; i--) {
+                    try {
+                        dstContainer.removeSubLevel(stagedSubs.get(i), SubLevelRemovalReason.REMOVED);
+                    } catch (Throwable cleanupEx) {
+                        LOGGER.error("Rollback cleanup failed for staged sub-level {}", stagedSubs.get(i).getUniqueId(), cleanupEx);
+                    }
+                }
+                try {
+                    engine.wal.abortAndDelete(txId);
+                } catch (IOException walEx) {
+                    LOGGER.error("Failed aborting WAL {}", txId, walEx);
+                }
+                complete(MigrationResult.failure(MigrationStatus.STAGE_FAILED, ex.getMessage(), request.subLevelId(), null));
+                return true;
+            }
+
+            // Commit boundary (non-rollback)
+            try {
+                engine.wal.markCommittedPendingFlush(txId);
+            } catch (IOException ex) {
+                LOGGER.error("Failed marking WAL {} as COMMITTED_PENDING_FLUSH", txId, ex);
+            }
+
+            for (ConnectivityResolver.SeverableTether tether : resolution.tethersToSever()) {
+                try {
+                    tether.sever(srcLevel);
+                } catch (Throwable ex) {
+                    LOGGER.warn("Failed severing external tether during commit", ex);
+                }
+            }
+
+            for (int i = 0; i < count; i++) {
+                ServerSubLevel srcSub = component.get(i);
+                ServerSubLevel dstSub = stagedSubs.get(i);
+                try {
+                    List<SubLevelLoadingTicket<?>> migratedTickets =
+                            SubLevelTicketOps.extractAndClearForceLoadTickets(srcLevel, srcContainer, srcSub);
+                    EntityMigrationPipeline.purgeSourcePlotResidents(srcLevel, snapshots.get(i).plotResidents());
+                    ChunkSectionMigrator.notifyContributorsBeforeSourceRemove(srcLevel, srcSub, engine.sharedQuery);
+                    srcContainer.removeSubLevel(srcSub, SubLevelRemovalReason.REMOVED);
+                    SubLevelTicketOps.applyForceLoadTickets(dstLevel, dstContainer, dstSub, migratedTickets);
+                } catch (Throwable ex) {
+                    LOGGER.error("Error purging source sub-level {} during commit", srcSub.getUniqueId(), ex);
+                }
+            }
+
+            var spawnedResidentsById = new HashMap<UUID, Entity>(spawnedResidents.size());
+            for (Entity spawned : spawnedResidents) {
+                spawnedResidentsById.put(spawned.getUUID(), spawned);
+            }
+            int movedEntities = EntityMigrationPipeline.migrateWorldEntities(
+                    srcLevel, dstLevel, entityPlan, oldPosesById, newSubsById, deltasById, groupLookup, spawnedResidentsById);
+
+            StructureDirectorySavedData dir = StructureDirectorySavedData.getOrCreate(engine.server);
+            for (ServerSubLevel staged : stagedSubs) {
+                engine.registerStabilizationHold(dstLevel, staged.getUniqueId());
+                upsertDirectoryEntry(dir, dstLevel, staged, componentIds);
+            }
+
+            complete(MigrationResult.success(request.subLevelId(), null, stagedSubs.size(), movedEntities));
+            return true;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Pack Task (Live -> Vault Archive)
+    // -------------------------------------------------------------------------
+
+    private static final class PackTask extends PendingTask {
+        final PackRequest request;
+
+        PackTask(PackRequest request, CompletableFuture<MigrationResult> future) {
+            super(future);
+            this.request = request;
+        }
+
+        @Override
+        boolean step(StructureMigrationEngine engine) {
+            ServerLevel srcLevel = engine.server.getLevel(request.sourceDimension());
+            if (srcLevel == null) {
+                complete(MigrationResult.failure(MigrationStatus.INVALID_REQUEST, "Unknown source dimension",
+                        request.subLevelId(), null));
+                return true;
+            }
+            ServerSubLevelContainer srcContainer = SubLevelContainer.getContainer(srcLevel);
+            if (srcContainer == null) {
+                complete(MigrationResult.failure(MigrationStatus.PREFLIGHT_FAILED, "SubLevelContainer unavailable",
+                        request.subLevelId(), null));
+                return true;
+            }
+
+            // Preflight and hydration
+            ConnectivityResolver.Resolution resolution = engine.connectivityResolver.resolve(
+                    srcLevel, request.subLevelId(), request.includeConnected(), request.tetherPolicy(), engine.sharedQuery);
+
+            if (!resolution.unloadedMemberIds().isEmpty()) {
+                boolean promoted = engine.promoteUnloadedMembers(srcLevel, srcContainer, resolution.unloadedMemberIds());
+                if (promoted && hydrationTicks++ < MAX_HYDRATION_TICKS) {
+                    return false;
+                }
+                complete(MigrationResult.failure(MigrationStatus.NOT_FOUND,
+                        "One or more sub-levels could not be loaded: " + resolution.unloadedMemberIds(),
+                        request.subLevelId(), null));
+                return true;
+            }
+
+            if (!engine.tryLockAdditionalSubLevels(this, resolution.componentIds())) {
+                complete(MigrationResult.failure(MigrationStatus.ALREADY_IN_FLIGHT,
+                        "Connected sub-level is already in flight", request.subLevelId(), null));
+                return true;
+            }
+
+            if (resolution.hasRigidWorldAnchor()) {
+                complete(MigrationResult.failure(MigrationStatus.RIGID_WORLD_ANCHOR,
+                        "Structure is rigidly anchored to world terrain",
+                        request.subLevelId(), resolution.rigidWorldAnchorPos()));
+                return true;
+            }
+            if (resolution.hasBlockingTether()) {
+                complete(MigrationResult.failure(MigrationStatus.EXTERNAL_TETHER_BLOCKED,
+                        "Structure has an external detachable tether",
+                        request.subLevelId(), resolution.blockingTetherPos()));
+                return true;
+            }
+
+            var component = new ArrayList<ServerSubLevel>(resolution.componentIds().size());
+            for (UUID id : resolution.componentIds()) {
+                SubLevel raw = srcContainer.getSubLevel(id);
+                if (!(raw instanceof ServerSubLevel sub) || sub.isRemoved()) {
+                    complete(MigrationResult.failure(MigrationStatus.NOT_FOUND, "Sub-level not found: " + id,
+                            request.subLevelId(), null));
+                    return true;
+                }
+                component.add(sub);
+            }
+
+            if (!areAllPlotEntitiesLoaded(srcLevel, component)) {
+                if (hydrationTicks++ < MAX_HYDRATION_TICKS) {
+                    return false;
+                }
+                complete(MigrationResult.failure(MigrationStatus.PREFLIGHT_FAILED,
+                        "Timed out waiting for plot chunk entities to load", request.subLevelId(), null));
+                return true;
+            }
+
+            // Side-effect-free capture & durable atomic vault persistence
+            List<UUID> componentIds = new ArrayList<>(resolution.componentIds());
+            var capturedEntries = new ArrayList<ChunkSectionMigrator.CapturedArchiveEntry>(component.size());
+            var archivedSubs = new ArrayList<ArchivedSubLevel>(component.size());
+            int totalBlocks = 0;
+            for (ServerSubLevel sub : component) {
+                ChunkSectionMigrator.CapturedArchiveEntry entry = ChunkSectionMigrator.captureToArchive(
+                        srcLevel, srcContainer, sub, componentIds, engine.sharedQuery);
+                capturedEntries.add(entry);
+                archivedSubs.add(entry.archivedSubLevel());
+                totalBlocks += entry.archivedSubLevel().blockCount();
+            }
+
+            UUID archiveId = UUID.randomUUID();
+            UUID txId = UUID.randomUUID();
+            String displayName = request.displayNameOverride() != null
+                    ? request.displayNameOverride()
+                    : component.get(0).getName();
+            var archive = new StructureArchive(
+                    archiveId,
+                    request.subLevelId(),
+                    System.currentTimeMillis(),
+                    displayName,
+                    totalBlocks,
+                    srcLevel.dimension().location().toString(),
+                    archivedSubs
+            );
+
+            try {
+                engine.wal.beginStaging(
+                        txId,
+                        Operation.PACK,
+                        srcLevel.dimension().location().toString(),
+                        null,
+                        archiveId,
+                        componentIds
+                );
+                engine.vaultStore.store(archive);
+            } catch (IOException ex) {
+                try {
+                    engine.vaultStore.deleteActive(archiveId);
+                    engine.wal.abortAndDelete(txId);
+                } catch (IOException cleanupEx) {
+                    LOGGER.error("Failed rolling back pack archive {}", archiveId, cleanupEx);
+                }
+                complete(MigrationResult.failure(MigrationStatus.STAGE_FAILED,
+                        "Failed writing vault archive: " + ex.getMessage(), request.subLevelId(), null));
+                return true;
+            }
+
+            // Commit boundary (non-rollback): eject passengers, kick living entities, purge archived residents, remove sub-levels
+            try {
+                engine.wal.markCommittedPendingFlush(txId);
+            } catch (IOException ex) {
+                LOGGER.error("Failed marking PACK WAL {} committed", txId, ex);
+            }
+
+            for (ConnectivityResolver.SeverableTether tether : resolution.tethersToSever()) {
+                try {
+                    tether.sever(srcLevel);
+                } catch (Throwable ex) {
+                    LOGGER.warn("Failed severing external tether during pack commit", ex);
+                }
+            }
+
+            StructureDirectorySavedData dir = StructureDirectorySavedData.getOrCreate(engine.server);
+            for (int i = 0; i < component.size(); i++) {
+                ServerSubLevel sub = component.get(i);
+                try {
+                    SubLevelTicketOps.extractAndClearForceLoadTickets(srcLevel, srcContainer, sub);
+                    EntityMigrationPipeline.finalizeSourcePackEntities(
+                            srcLevel, sub, capturedEntries.get(i).plotResidents());
+                    ChunkSectionMigrator.notifyContributorsBeforeSourceRemove(srcLevel, sub, engine.sharedQuery);
+                    srcContainer.removeSubLevel(sub, SubLevelRemovalReason.REMOVED);
+                    dir.remove(sub.getUniqueId());
+                } catch (Throwable ex) {
+                    LOGGER.error("Error removing packed source sub-level {}", sub.getUniqueId(), ex);
+                }
+            }
+
+            complete(MigrationResult.success(request.subLevelId(), archiveId, component.size(), 0));
+            return true;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Unpack Task (Vault Archive -> Live)
+    // -------------------------------------------------------------------------
+
+    private static final class UnpackTask extends PendingTask {
+        final UnpackRequest request;
+        @Nullable StructureArchive loadedArchive;
+
+        UnpackTask(UnpackRequest request, CompletableFuture<MigrationResult> future) {
+            super(future);
+            this.request = request;
+        }
+
+        @Override
+        boolean step(StructureMigrationEngine engine) {
+            ServerLevel dstLevel = engine.server.getLevel(request.targetDimension());
+            if (dstLevel == null) {
+                complete(MigrationResult.failure(MigrationStatus.INVALID_REQUEST, "Unknown target dimension"));
+                return true;
+            }
+            ServerSubLevelContainer dstContainer = SubLevelContainer.getContainer(dstLevel);
+            if (dstContainer == null) {
+                complete(MigrationResult.failure(MigrationStatus.PREFLIGHT_FAILED, "SubLevelContainer unavailable"));
+                return true;
+            }
+
+            // Preflight
+            if (loadedArchive == null) {
+                try {
+                    Optional<StructureArchive> opt = engine.vaultStore.tryLoad(request.archiveId());
+                    if (opt.isEmpty()) {
+                        complete(MigrationResult.failure(MigrationStatus.ARCHIVE_NOT_FOUND,
+                                "Archive not found or already consumed: " + request.archiveId()));
+                        return true;
+                    }
+                    loadedArchive = opt.get();
+                } catch (StructureArchiveCodec.ArchiveCorruptedException ex) {
+                    complete(MigrationResult.failure(MigrationStatus.ARCHIVE_CORRUPTED, ex.getMessage()));
+                    return true;
+                } catch (IOException ex) {
+                    complete(MigrationResult.failure(MigrationStatus.PREFLIGHT_FAILED, ex.getMessage()));
+                    return true;
+                }
+            }
+
+            StructureArchive archive = loadedArchive;
+            if (!engine.tryLockAdditionalSubLevels(this, archive.subLevelUuids())) {
+                complete(MigrationResult.failure(MigrationStatus.ALREADY_IN_FLIGHT,
+                        "One or more archived sub-level UUIDs are already in flight",
+                        archive.rootSubLevelUuid(), null));
+                return true;
+            }
+
+            StructureDirectorySavedData dir = StructureDirectorySavedData.getOrCreate(engine.server);
+            for (UUID id : archive.subLevelUuids()) {
+                if (dir.isLive(id) || dstContainer.getSubLevel(id) != null) {
+                    complete(MigrationResult.failure(MigrationStatus.DUPLICATE_LIVE_UUID,
+                            "Sub-level UUID already exists live in world: " + id, id, null));
+                    return true;
+                }
+            }
+
+            MigrationResult posErr = validateTargetPosition(dstLevel, request.targetPosition(), archive.rootSubLevelUuid());
+            if (posErr != null) {
+                complete(posErr);
+                return true;
+            }
+
+            ChunkPos dstChunk = new ChunkPos(BlockPos.containing(
+                    request.targetPosition().x(), request.targetPosition().y(), request.targetPosition().z()));
+            addDestinationTicket(dstLevel, dstChunk);
+            if (!isDestinationTicking(dstLevel, dstChunk)) {
+                if (hydrationTicks++ < MAX_HYDRATION_TICKS) {
+                    return false;
+                }
+                complete(MigrationResult.failure(MigrationStatus.PREFLIGHT_FAILED,
+                        "Timed out waiting for destination chunks to become ticking", archive.rootSubLevelUuid(), null));
+                return true;
+            }
+
+            List<ArchivedSubLevel> archivedSubs = archive.subLevels();
+            int count = archivedSubs.size();
+            List<int[]> freePlots = findFreePlots(dstContainer, count);
+            if (freePlots.size() < count) {
+                complete(MigrationResult.failure(MigrationStatus.NO_FREE_PLOT,
+                        "Destination dimension has insufficient free plot slots", archive.rootSubLevelUuid(), null));
+                return true;
+            }
+
+            var deltas = new ArrayList<PlotDelta>(count);
+            int[] srcRelXs = new int[count];
+            int[] srcRelZs = new int[count];
+            var oldPoseList = new ArrayList<Pose3dc>(count);
+
+            for (int i = 0; i < count; i++) {
+                ArchivedSubLevel archived = archivedSubs.get(i);
+                int srcRelX = archived.archivedPlotOrigin().plotX();
+                int srcRelZ = archived.archivedPlotOrigin().plotZ();
+                srcRelXs[i] = srcRelX;
+                srcRelZs[i] = srcRelZ;
+                oldPoseList.add(SableNBTUtils.readPose3d(archived.poseTag()));
+
+                int[] dstPlot = freePlots.get(i);
+                PlotDeltaCalculator.Result calc = PlotDeltaCalculator.calculate(
+                        srcRelX, srcRelZ,
+                        archived.archivedPlotOrigin().minSectionY(),
+                        archived.maxSectionY(),
+                        dstPlot[0], dstPlot[1], dstLevel);
+                if (calc instanceof PlotDeltaCalculator.Result.HeightExceeded exceeded) {
+                    complete(MigrationResult.failure(MigrationStatus.HEIGHT_EXCEEDED,
+                            "Archived structure requires " + exceeded.requiredSections() + " sections, destination allows " + exceeded.availableSections(),
+                            archived.subLevelUuid(), null));
+                    return true;
+                }
+                deltas.add(calc.deltaOrNull());
+            }
+
+            // WAL staging
+            UUID txId = UUID.randomUUID();
+            try {
+                engine.wal.beginStaging(
+                        txId,
+                        Operation.UNPACK,
+                        null,
+                        dstLevel.dimension().location().toString(),
+                        archive.archiveId(),
+                        archive.subLevelUuids()
+                );
+            } catch (IOException ex) {
+                complete(MigrationResult.failure(MigrationStatus.PREFLIGHT_FAILED, "Failed writing WAL: " + ex.getMessage(),
+                        archive.rootSubLevelUuid(), null));
+                return true;
+            }
+
+            // Target staging
+            Pose3dc rootOldPose = oldPoseList.get(0);
+            Quaterniond rootTargetOri = request.targetOrientation() != null
+                    ? new Quaterniond(request.targetOrientation()).normalize()
+                    : new Quaterniond(rootOldPose.orientation()).normalize();
+            Quaterniond deltaRot = new Quaterniond(rootTargetOri)
+                    .mul(new Quaterniond(rootOldPose.orientation()).invert())
+                    .normalize();
+
+            PlotNbtRemapper.PlotLookup groupLookup = buildGroupLookup(srcRelXs, srcRelZs, deltas);
+            Map<UUID, SubLevelSchematicSerializationContext.SchematicMapping> groupMappings =
+                    buildGroupSchematicMappings(archive.subLevelUuids(), deltas, oldPoseList,
+                            rootOldPose, request.targetPosition(), deltaRot);
+
+            var stagedSubs = new ArrayList<ServerSubLevel>(count);
+            var spawnedResidents = new ArrayList<Entity>();
+
+            try {
+                for (int i = 0; i < count; i++) {
+                    ArchivedSubLevel archived = archivedSubs.get(i);
+                    int[] dstPlot = freePlots.get(i);
+                    ServerSubLevel staged = ChunkSectionMigrator.stageFromArchive(
+                            dstLevel, dstContainer, dstPlot[0], dstPlot[1], deltas.get(i), groupLookup, groupMappings,
+                            archived, rootOldPose, oldPoseList.get(i), request.targetPosition(), deltaRot);
+                    stagedSubs.add(staged);
+                }
+
+                // Materialize archived plot-resident entities only after all sub-levels are staged
+                for (int i = 0; i < count; i++) {
+                    ArchivedSubLevel archived = archivedSubs.get(i);
+                    var residents = new ArrayList<EntityMigrationPipeline.CapturedResidentEntity>(archived.plotEntities().size());
+                    for (CompoundTag entityTag : archived.plotEntities()) {
+                        UUID eid = entityTag.hasUUID("UUID") ? entityTag.getUUID("UUID") : UUID.randomUUID();
+                        var posList = entityTag.getList("Pos", net.minecraft.nbt.Tag.TAG_DOUBLE);
+                        double ex = posList.size() == 3 ? posList.getDouble(0) : 0.0;
+                        double ey = posList.size() == 3 ? posList.getDouble(1) : 0.0;
+                        double ez = posList.size() == 3 ? posList.getDouble(2) : 0.0;
+                        residents.add(new EntityMigrationPipeline.CapturedResidentEntity(eid, entityTag, ex, ey, ez));
+                    }
+                    spawnedResidents.addAll(EntityMigrationPipeline.spawnPlotResidents(
+                            dstLevel, residents, deltas.get(i), groupLookup));
+                }
+            } catch (Throwable ex) {
+                LOGGER.error("Target staging failed for unpack {}, rolling back", archive.archiveId(), ex);
+                for (Entity spawned : spawnedResidents) {
+                    if (!spawned.isRemoved()) {
+                        spawned.discard();
+                    }
+                }
+                for (int i = stagedSubs.size() - 1; i >= 0; i--) {
+                    try {
+                        dstContainer.removeSubLevel(stagedSubs.get(i), SubLevelRemovalReason.REMOVED);
+                    } catch (Throwable cleanupEx) {
+                        LOGGER.error("Rollback cleanup failed for unpacked sub-level {}", stagedSubs.get(i).getUniqueId(), cleanupEx);
+                    }
+                }
+                try {
+                    engine.wal.abortAndDelete(txId);
+                } catch (IOException walEx) {
+                    LOGGER.error("Failed aborting WAL {}", txId, walEx);
+                }
+                complete(MigrationResult.failure(MigrationStatus.STAGE_FAILED, ex.getMessage(),
+                        archive.rootSubLevelUuid(), null));
+                return true;
+            }
+
+            // Commit boundary & staged archive unlink
+            try {
+                if (!engine.vaultStore.stageUnlink(archive.archiveId())) {
+                    for (Entity spawned : spawnedResidents) {
+                        if (!spawned.isRemoved()) spawned.discard();
+                    }
+                    for (int i = stagedSubs.size() - 1; i >= 0; i--) {
+                        dstContainer.removeSubLevel(stagedSubs.get(i), SubLevelRemovalReason.REMOVED);
+                    }
+                    engine.wal.abortAndDelete(txId);
+                    complete(MigrationResult.failure(MigrationStatus.ARCHIVE_NOT_FOUND,
+                            "Archive was already consumed: " + archive.archiveId()));
+                    return true;
+                }
+                engine.wal.markCommittedPendingFlush(txId);
+            } catch (IOException ex) {
+                LOGGER.error("Failed staging unlink / committing WAL {} for archive {}", txId, archive.archiveId(), ex);
+            }
+
+            List<UUID> allIds = archive.subLevelUuids();
+            for (ServerSubLevel staged : stagedSubs) {
+                engine.registerStabilizationHold(dstLevel, staged.getUniqueId());
+                upsertDirectoryEntry(dir, dstLevel, staged, allIds);
+            }
+
+            complete(MigrationResult.success(archive.rootSubLevelUuid(), archive.archiveId(), stagedSubs.size(), 0));
+            return true;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Delete Task (live or unloaded full-chain cleanup)
+    // -------------------------------------------------------------------------
+
+    private static final class DeleteTask extends PendingTask {
+        final ResourceKey<Level> dimension;
+        final UUID subLevelId;
+
+        DeleteTask(ResourceKey<Level> dimension, UUID subLevelId, CompletableFuture<MigrationResult> future) {
+            super(future);
+            this.dimension = dimension;
+            this.subLevelId = subLevelId;
+        }
+
+        @Override
+        boolean step(StructureMigrationEngine engine) {
+            ServerLevel level = engine.server.getLevel(dimension);
+            if (level == null) {
+                complete(MigrationResult.failure(MigrationStatus.INVALID_REQUEST, "Unknown dimension", subLevelId, null));
+                return true;
+            }
+            ServerSubLevelContainer container = SubLevelContainer.getContainer(level);
+            if (container == null) {
+                complete(MigrationResult.failure(MigrationStatus.PREFLIGHT_FAILED, "SubLevelContainer unavailable", subLevelId, null));
+                return true;
+            }
+
+            SubLevel raw = container.getSubLevel(subLevelId);
+            if (raw == null) {
+                MigrationRecoveryOps.tryLoadUnloadedSubLevel(engine.server, level, container, subLevelId);
+                raw = container.getSubLevel(subLevelId);
+            }
+
+            StructureDirectorySavedData dir = StructureDirectorySavedData.getOrCreate(engine.server);
+            if (raw instanceof ServerSubLevel sub && !sub.isRemoved()) {
+                SubLevelTicketOps.extractAndClearForceLoadTickets(level, container, sub);
+                ChunkSectionMigrator.notifyContributorsBeforeSourceRemove(level, sub, engine.sharedQuery);
+                container.removeSubLevel(sub, SubLevelRemovalReason.REMOVED);
+                dir.remove(subLevelId);
+                SubLevelOccupancySavedData.getOrLoad(level).setDirty();
+                complete(MigrationResult.success(subLevelId, null, 1, 0));
+                return true;
+            }
+
+            SubLevelTicketOps.clearResidualTicketMaps(level, container, null, subLevelId);
+            if (dir.remove(subLevelId)) {
+                SubLevelOccupancySavedData.getOrLoad(level).setDirty();
+                complete(MigrationResult.success(subLevelId, null, 1, 0));
+            } else {
+                complete(MigrationResult.failure(MigrationStatus.NOT_FOUND, "Sub-level not found: " + subLevelId, subLevelId, null));
+            }
+            return true;
+        }
+    }
+}

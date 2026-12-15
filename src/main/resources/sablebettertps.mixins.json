@@ -25,7 +25,11 @@
     "compat.create.SchematicPlacePacketMixin",
     "ticket.PhysicsChunkTicketManagerMixin",
     "tracking.SubLevelTrackingSystemMixin",
-    "tracking.ServerPlayerTrackingMixin"
+    "tracking.ServerPlayerTrackingMixin",
+    "migration.ClientSableInterpolationStateMixin",
+    "migration.MinecraftDimensionChangeMixin",
+    "migration.SableUDPChannelHandlerClientMixin",
+    "migration.RapierConstraintTrackingMixin"
   ],
   "injectors": {
     "defaultRequire": 1
