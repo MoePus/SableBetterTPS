@@ -13,6 +13,9 @@ import org.joml.Vector3dc;
 /**
  * Request to move a live sub-level (and optionally its rigid connected component and accompanying
  * world entities) to a target world pose within the same or another dimension.
+ *
+ * <p>Teleportation fails with {@link MigrationStatus#TELEPORT_FORBIDDEN_BLOCK} if any sub-level in
+ * the component contains a block in {@link SableStructureTags#CANNOT_TELEPORT}.
  */
 public record TeleportRequest(
         ResourceKey<Level> sourceDimension,
@@ -58,6 +61,67 @@ public record TeleportRequest(
                 true,
                 true,
                 TetherPolicy.FAIL_ON_EXTERNAL
+        );
+    }
+
+    public static TeleportRequest of(
+            ResourceKey<Level> sourceDimension,
+            UUID subLevelId,
+            ResourceKey<Level> targetDimension,
+            Vector3dc targetPosition
+    ) {
+        return new TeleportRequest(sourceDimension, subLevelId, targetDimension, targetPosition);
+    }
+
+    public TeleportRequest withOrientation(@Nullable Quaterniondc targetOrientation) {
+        return new TeleportRequest(
+                sourceDimension,
+                subLevelId,
+                targetDimension,
+                targetPosition,
+                targetOrientation,
+                includeConnected,
+                includeWorldEntities,
+                tetherPolicy
+        );
+    }
+
+    public TeleportRequest withIncludeConnected(boolean includeConnected) {
+        return new TeleportRequest(
+                sourceDimension,
+                subLevelId,
+                targetDimension,
+                targetPosition,
+                targetOrientation,
+                includeConnected,
+                includeWorldEntities,
+                tetherPolicy
+        );
+    }
+
+    public TeleportRequest withIncludeWorldEntities(boolean includeWorldEntities) {
+        return new TeleportRequest(
+                sourceDimension,
+                subLevelId,
+                targetDimension,
+                targetPosition,
+                targetOrientation,
+                includeConnected,
+                includeWorldEntities,
+                tetherPolicy
+        );
+    }
+
+    public TeleportRequest withTetherPolicy(TetherPolicy tetherPolicy) {
+        return new TeleportRequest(
+                sourceDimension,
+                subLevelId,
+                targetDimension,
+                targetPosition,
+                targetOrientation,
+                includeConnected,
+                includeWorldEntities,
+                tetherPolicy
         );
     }
 }

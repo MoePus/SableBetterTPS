@@ -7,6 +7,18 @@ import org.jetbrains.annotations.Nullable;
 
 /**
  * Immutable result of an asynchronous structure migration, pack, unpack, or delete operation.
+ *
+ * @param status                terminal outcome code
+ * @param message               optional human-readable detail on failure
+ * @param primarySubLevelId     root sub-level UUID involved in the operation, if known
+ * @param archiveId             vault archive UUID produced by {@code pack}, or {@code null} otherwise
+ * @param affectedSubLevelCount number of sub-levels moved, packed, unpacked, or deleted on success
+ * @param movedEntityCount      number of accompanying world entities moved by {@code teleport}
+ * @param blockingPos           block position responsible for a preflight block (such as
+ *                              {@link MigrationStatus#RIGID_WORLD_ANCHOR},
+ *                              {@link MigrationStatus#EXTERNAL_TETHER_BLOCKED},
+ *                              {@link MigrationStatus#PACK_FORBIDDEN_BLOCK}, or
+ *                              {@link MigrationStatus#TELEPORT_FORBIDDEN_BLOCK}), if applicable
  */
 public record MigrationResult(
         MigrationStatus status,

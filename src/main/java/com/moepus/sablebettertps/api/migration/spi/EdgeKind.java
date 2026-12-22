@@ -1,4 +1,6 @@
-package com.moepus.sablebettertps.api.migration;
+package com.moepus.sablebettertps.api.migration.spi;
+
+import com.moepus.sablebettertps.api.migration.TetherPolicy;
 
 /**
  * Classification of an explicit structural connection between a source sub-level and either

@@ -9,6 +9,10 @@ import org.jetbrains.annotations.Nullable;
 /**
  * Request to move a live sub-level (and optionally its rigid connected component) out of the world
  * into a single-use server vault archive.
+ *
+ * <p>Non-contraption passengers are dismounted when packing. Packing fails with
+ * {@link MigrationStatus#PACK_FORBIDDEN_BLOCK} if any sub-level in the component contains a block
+ * in {@link SableStructureTags#CANNOT_PACK}.
  */
 public record PackRequest(
         ResourceKey<Level> sourceDimension,
@@ -25,5 +29,21 @@ public record PackRequest(
 
     public PackRequest(ResourceKey<Level> sourceDimension, UUID subLevelId) {
         this(sourceDimension, subLevelId, true, TetherPolicy.FAIL_ON_EXTERNAL, null);
+    }
+
+    public static PackRequest of(ResourceKey<Level> sourceDimension, UUID subLevelId) {
+        return new PackRequest(sourceDimension, subLevelId);
+    }
+
+    public PackRequest withIncludeConnected(boolean includeConnected) {
+        return new PackRequest(sourceDimension, subLevelId, includeConnected, tetherPolicy, displayNameOverride);
+    }
+
+    public PackRequest withTetherPolicy(TetherPolicy tetherPolicy) {
+        return new PackRequest(sourceDimension, subLevelId, includeConnected, tetherPolicy, displayNameOverride);
+    }
+
+    public PackRequest withDisplayName(@Nullable String displayNameOverride) {
+        return new PackRequest(sourceDimension, subLevelId, includeConnected, tetherPolicy, displayNameOverride);
     }
 }

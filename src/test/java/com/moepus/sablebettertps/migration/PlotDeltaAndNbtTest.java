@@ -1,6 +1,6 @@
 package com.moepus.sablebettertps.migration;
 
-import com.moepus.sablebettertps.api.migration.PlotDelta;
+import com.moepus.sablebettertps.api.migration.spi.PlotDelta;
 import com.moepus.sablebettertps.migration.math.PlotDeltaCalculator;
 import com.moepus.sablebettertps.migration.nbt.PlotNbtRemapper;
 import java.util.List;

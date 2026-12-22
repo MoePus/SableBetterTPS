@@ -1,8 +1,8 @@
 package com.moepus.sablebettertps.migration.engine;
 
-import com.moepus.sablebettertps.api.migration.PlotDelta;
 import com.moepus.sablebettertps.api.migration.SableStructureApi;
-import com.moepus.sablebettertps.api.migration.StructureMigrationContributor;
+import com.moepus.sablebettertps.api.migration.spi.PlotDelta;
+import com.moepus.sablebettertps.api.migration.spi.StructureMigrationContributor;
 import com.moepus.sablebettertps.migration.nbt.PlotNbtRemapper;
 import com.moepus.sablebettertps.migration.vault.StructureArchiveCodec.ArchivedChunk;
 import com.moepus.sablebettertps.migration.vault.StructureArchiveCodec.ArchivedPlotOrigin;

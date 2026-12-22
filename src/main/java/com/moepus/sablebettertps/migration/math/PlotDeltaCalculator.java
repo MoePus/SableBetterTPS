@@ -1,6 +1,6 @@
 package com.moepus.sablebettertps.migration.math;
 
-import com.moepus.sablebettertps.api.migration.PlotDelta;
+import com.moepus.sablebettertps.api.migration.spi.PlotDelta;
 import java.util.Objects;
 import net.minecraft.world.level.LevelHeightAccessor;
 import org.jetbrains.annotations.Nullable;

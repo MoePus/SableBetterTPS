@@ -1,6 +1,6 @@
 package com.moepus.sablebettertps.migration.nbt;
 
-import com.moepus.sablebettertps.api.migration.PlotDelta;
+import com.moepus.sablebettertps.api.migration.spi.PlotDelta;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;

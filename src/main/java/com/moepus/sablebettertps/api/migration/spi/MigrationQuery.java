@@ -1,4 +1,4 @@
-package com.moepus.sablebettertps.api.migration;
+package com.moepus.sablebettertps.api.migration.spi;
 
 import dev.ryanhcode.sable.sublevel.ServerSubLevel;
 import java.util.UUID;

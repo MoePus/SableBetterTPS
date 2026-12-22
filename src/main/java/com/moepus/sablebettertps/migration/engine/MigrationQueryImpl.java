@@ -1,7 +1,7 @@
 package com.moepus.sablebettertps.migration.engine;
 
-import com.moepus.sablebettertps.api.migration.BlockEntityVisitor;
-import com.moepus.sablebettertps.api.migration.MigrationQuery;
+import com.moepus.sablebettertps.api.migration.spi.BlockEntityVisitor;
+import com.moepus.sablebettertps.api.migration.spi.MigrationQuery;
 import dev.ryanhcode.sable.api.sublevel.ServerSubLevelContainer;
 import dev.ryanhcode.sable.api.sublevel.SubLevelContainer;
 import dev.ryanhcode.sable.sublevel.ServerSubLevel;

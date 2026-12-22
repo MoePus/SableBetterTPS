@@ -1,5 +1,7 @@
 package com.moepus.sablebettertps.api.migration;
 
+import com.moepus.sablebettertps.api.migration.spi.StructureConnectivityContributor;
+import com.moepus.sablebettertps.api.migration.spi.StructureMigrationContributor;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -9,6 +11,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.Level;
+import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -21,25 +24,45 @@ import org.jetbrains.annotations.Nullable;
  */
 public interface SableStructureApi {
 
+    /**
+     * Moves a live physical structure (and optionally its rigid connected component and
+     * accompanying world entities) to a target pose within the same or another dimension.
+     *
+     * <p>Rejected during preflight with {@link MigrationStatus#TELEPORT_FORBIDDEN_BLOCK} if any
+     * sub-level in the component contains a block in {@link SableStructureTags#CANNOT_TELEPORT}.
+     */
     CompletableFuture<MigrationResult> teleport(TeleportRequest request);
 
+    /**
+     * Moves a live physical structure (and optionally its rigid connected component) out of the
+     * world into a single-use server vault archive.
+     *
+     * <p>Rejected during preflight with {@link MigrationStatus#PACK_FORBIDDEN_BLOCK} if any
+     * sub-level in the component contains a block in {@link SableStructureTags#CANNOT_PACK}.
+     */
     CompletableFuture<MigrationResult> pack(PackRequest request);
 
+    /**
+     * Consumes a vaulted archive and materializes its sub-levels at a target world pose.
+     */
     CompletableFuture<MigrationResult> unpack(UnpackRequest request);
 
+    /**
+     * Permanently deletes a live or unloaded sub-level in {@code dimension}.
+     */
     CompletableFuture<MigrationResult> delete(ResourceKey<Level> dimension, UUID subLevelId);
 
+    /**
+     * Returns {@code true} if the directory has any live or unloaded structures recorded in
+     * {@code dimension}.
+     */
     boolean hasAnyStoredStructures(ResourceKey<Level> dimension);
 
+    /**
+     * Visits directory summaries for all structures recorded in {@code dimension} without
+     * allocating intermediate lists.
+     */
     void forEachStructure(ResourceKey<Level> dimension, StructureVisitor visitor);
-
-    default void registerConnectivityContributor(StructureConnectivityContributor contributor) {
-        addConnectivityContributor(contributor);
-    }
-
-    default void registerMigrationContributor(StructureMigrationContributor contributor) {
-        addMigrationContributor(contributor);
-    }
 
     /**
      * Returns the active API implementation, throwing if no engine is currently registered.
@@ -60,25 +83,10 @@ public interface SableStructureApi {
     }
 
     /**
-     * Registers the global API delegate.
-     */
-    static void register(SableStructureApi implementation) {
-        Holder.INSTANCE.set(Objects.requireNonNull(implementation, "implementation"));
-    }
-
-    /**
-     * Clears the global API delegate if it matches {@code expected}.
-     */
-    static void unregister(SableStructureApi expected) {
-        Objects.requireNonNull(expected, "expected");
-        Holder.INSTANCE.compareAndSet(expected, null);
-    }
-
-    /**
      * Registers a {@link StructureConnectivityContributor} globally. May be called during mod
      * initialization before a server instance starts.
      */
-    static void addConnectivityContributor(StructureConnectivityContributor contributor) {
+    static void registerConnectivityContributor(StructureConnectivityContributor contributor) {
         Objects.requireNonNull(contributor, "contributor");
         Objects.requireNonNull(contributor.modId(), "contributor.modId()");
         if (!Holder.CONNECTIVITY.contains(contributor)) {
@@ -90,7 +98,7 @@ public interface SableStructureApi {
      * Registers a {@link StructureMigrationContributor} globally. May be called during mod
      * initialization before a server instance starts.
      */
-    static void addMigrationContributor(StructureMigrationContributor contributor) {
+    static void registerMigrationContributor(StructureMigrationContributor contributor) {
         Objects.requireNonNull(contributor, "contributor");
         Objects.requireNonNull(contributor.modId(), "contributor.modId()");
         if (!Holder.MIGRATION.contains(contributor)) {
@@ -99,8 +107,26 @@ public interface SableStructureApi {
     }
 
     /**
+     * Registers the global API delegate.
+     */
+    @ApiStatus.Internal
+    static void register(SableStructureApi implementation) {
+        Holder.INSTANCE.set(Objects.requireNonNull(implementation, "implementation"));
+    }
+
+    /**
+     * Clears the global API delegate if it matches {@code expected}.
+     */
+    @ApiStatus.Internal
+    static void unregister(SableStructureApi expected) {
+        Objects.requireNonNull(expected, "expected");
+        Holder.INSTANCE.compareAndSet(expected, null);
+    }
+
+    /**
      * Returns an unmodifiable live view of registered connectivity contributors without copying.
      */
+    @ApiStatus.Internal
     static List<StructureConnectivityContributor> connectivityContributors() {
         return Holder.CONNECTIVITY_VIEW;
     }
@@ -108,6 +134,7 @@ public interface SableStructureApi {
     /**
      * Returns an unmodifiable live view of registered migration contributors without copying.
      */
+    @ApiStatus.Internal
     static List<StructureMigrationContributor> migrationContributors() {
         return Holder.MIGRATION_VIEW;
     }

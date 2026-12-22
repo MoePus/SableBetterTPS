@@ -43,4 +43,16 @@ public record UnpackRequest(
     ) {
         this(archiveId, targetDimension, targetPosition, null);
     }
+
+    public static UnpackRequest of(
+            UUID archiveId,
+            ResourceKey<Level> targetDimension,
+            Vector3dc targetPosition
+    ) {
+        return new UnpackRequest(archiveId, targetDimension, targetPosition);
+    }
+
+    public UnpackRequest withOrientation(@Nullable Quaterniondc targetOrientation) {
+        return new UnpackRequest(archiveId, targetDimension, targetPosition, targetOrientation);
+    }
 }

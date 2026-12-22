@@ -1,10 +1,10 @@
 package com.moepus.sablebettertps.migration.engine;
 
-import com.moepus.sablebettertps.api.migration.EdgeKind;
-import com.moepus.sablebettertps.api.migration.EdgeSink;
 import com.moepus.sablebettertps.api.migration.SableStructureApi;
-import com.moepus.sablebettertps.api.migration.StructureConnectivityContributor;
 import com.moepus.sablebettertps.api.migration.TetherPolicy;
+import com.moepus.sablebettertps.api.migration.spi.EdgeKind;
+import com.moepus.sablebettertps.api.migration.spi.EdgeSink;
+import com.moepus.sablebettertps.api.migration.spi.StructureConnectivityContributor;
 import dev.ryanhcode.sable.api.block.BlockEntitySubLevelActor;
 import dev.ryanhcode.sable.api.physics.constraint.PhysicsConstraintHandle;
 import dev.ryanhcode.sable.api.physics.object.rope.RopeHandle;

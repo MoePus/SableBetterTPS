@@ -1,6 +1,6 @@
 package com.moepus.sablebettertps.migration.engine;
 
-import com.moepus.sablebettertps.api.migration.EdgeKind;
+import com.moepus.sablebettertps.api.migration.spi.EdgeKind;
 import dev.ryanhcode.sable.api.physics.PhysicsPipelineBody;
 import dev.ryanhcode.sable.api.physics.constraint.FreeConstraintConfiguration;
 import dev.ryanhcode.sable.api.physics.constraint.PhysicsConstraintConfiguration;
@@ -23,7 +23,7 @@ import org.joml.Vector3dc;
  * scanning world space.
  *
  * <p>Joints owned by block entities or external mods are reconstructed on the destination dimension
- * when those block entities or {@link com.moepus.sablebettertps.api.migration.StructureMigrationContributor}
+ * when those block entities or {@link com.moepus.sablebettertps.api.migration.spi.StructureMigrationContributor}
  * implementations restore; standalone unmanaged Rapier joints without a backing owner are not
  * serialized by this registry.
  */

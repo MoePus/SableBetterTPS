@@ -2,19 +2,20 @@ package com.moepus.sablebettertps.migration;
 
 import com.moepus.sablebettertps.MixinPlugin;
 import com.moepus.sablebettertps.SableBetterTps;
-import com.moepus.sablebettertps.api.migration.EdgeKind;
-import com.moepus.sablebettertps.api.migration.EdgeSink;
-import com.moepus.sablebettertps.api.migration.MigrationQuery;
 import com.moepus.sablebettertps.api.migration.MigrationResult;
 import com.moepus.sablebettertps.api.migration.MigrationStatus;
 import com.moepus.sablebettertps.api.migration.PackRequest;
-import com.moepus.sablebettertps.api.migration.PlotDelta;
 import com.moepus.sablebettertps.api.migration.SableStructureApi;
-import com.moepus.sablebettertps.api.migration.StructureConnectivityContributor;
-import com.moepus.sablebettertps.api.migration.StructureMigrationContributor;
+import com.moepus.sablebettertps.api.migration.SableStructureTags;
 import com.moepus.sablebettertps.api.migration.TeleportRequest;
 import com.moepus.sablebettertps.api.migration.TetherPolicy;
 import com.moepus.sablebettertps.api.migration.UnpackRequest;
+import com.moepus.sablebettertps.api.migration.spi.EdgeKind;
+import com.moepus.sablebettertps.api.migration.spi.EdgeSink;
+import com.moepus.sablebettertps.api.migration.spi.MigrationQuery;
+import com.moepus.sablebettertps.api.migration.spi.PlotDelta;
+import com.moepus.sablebettertps.api.migration.spi.StructureConnectivityContributor;
+import com.moepus.sablebettertps.api.migration.spi.StructureMigrationContributor;
 import com.moepus.sablebettertps.config.SableBetterTpsConfig;
 import com.moepus.sablebettertps.migration.engine.ChunkSectionMigrator;
 import com.moepus.sablebettertps.migration.engine.ConnectivityResolver;
@@ -88,6 +89,7 @@ import net.minecraft.core.MappedRegistry;
 import net.minecraft.core.RegistrationInfo;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceKey;
@@ -164,6 +166,11 @@ final class MigrationEndToEndTest {
         WovenClasses.run(getClass(), "runEntitiesHeightmapAndTimeoutE2E", dir);
     }
 
+    @Test
+    void forbiddenBlockTagsBlockPackAndTeleportWithoutFalsePositives(@TempDir Path dir) throws Throwable {
+        WovenClasses.run(getClass(), "runForbiddenBlockTagsE2E", dir);
+    }
+
     // -------------------------------------------------------------------------
     // (a) Pack -> Unpack cross-dimension + PlotDelta + Contributor + Anti-dupe
     // -------------------------------------------------------------------------
@@ -213,8 +220,8 @@ final class MigrationEndToEndTest {
                         restoredPayloads.put(dstSub.getUniqueId(), data.getString("tag"));
                     }
                 };
-                SableStructureApi.addConnectivityContributor(connContrib);
-                SableStructureApi.addMigrationContributor(migContrib);
+                SableStructureApi.registerConnectivityContributor(connContrib);
+                SableStructureApi.registerMigrationContributor(migContrib);
 
                 // 1. Pack connected component
                 CompletableFuture<MigrationResult> packFuture = SableStructureApi.get().pack(
@@ -615,6 +622,116 @@ final class MigrationEndToEndTest {
                         "Source ship must remain intact after hydration timeout");
                 assertNull(env.nether.container.getSubLevel(shipId));
             } finally {
+                StructureMigrationEngine.onServerStopping(env.server);
+                StructureMigrationEngine.onServerStopped(env.server);
+            }
+        }
+    }
+
+    static void runForbiddenBlockTagsE2E(Path worldRoot) throws Exception {
+        // Verify fluent request factories
+        UUID sampleId = UUID.randomUUID();
+        PackRequest fluentPack = PackRequest.of(Level.OVERWORLD, sampleId)
+                .withIncludeConnected(false)
+                .withTetherPolicy(TetherPolicy.SEVER_EXTERNAL)
+                .withDisplayName("Custom");
+        assertFalse(fluentPack.includeConnected());
+        assertEquals(TetherPolicy.SEVER_EXTERNAL, fluentPack.tetherPolicy());
+        assertEquals("Custom", fluentPack.displayNameOverride());
+
+        Quaterniond yaw90 = new Quaterniond().rotateY(Math.PI * 0.5);
+        UnpackRequest fluentUnpack = UnpackRequest.of(sampleId, Level.NETHER, new Vector3d(1, 2, 3))
+                .withOrientation(yaw90);
+        assertNotNull(fluentUnpack.targetOrientation());
+
+        TeleportRequest fluentTp = TeleportRequest.of(Level.OVERWORLD, sampleId, Level.NETHER, new Vector3d(4, 5, 6))
+                .withOrientation(yaw90)
+                .withIncludeConnected(false)
+                .withIncludeWorldEntities(false)
+                .withTetherPolicy(TetherPolicy.SEVER_EXTERNAL);
+        assertFalse(fluentTp.includeConnected());
+        assertFalse(fluentTp.includeWorldEntities());
+        assertEquals(TetherPolicy.SEVER_EXTERNAL, fluentTp.tetherPolicy());
+        assertNotNull(fluentTp.targetOrientation());
+
+        try (var env = new E2EEnvironment(worldRoot)) {
+            // Bind CANNOT_PACK -> BEDROCK and CANNOT_TELEPORT -> OBSIDIAN in built-in block registry
+            BuiltInRegistries.BLOCK.bindTags(Map.of(
+                    SableStructureTags.CANNOT_PACK, List.of(Blocks.BEDROCK.builtInRegistryHolder()),
+                    SableStructureTags.CANNOT_TELEPORT, List.of(Blocks.OBSIDIAN.builtInRegistryHolder())
+            ));
+            StructureMigrationEngine.onServerStarted(env.server);
+            try {
+                SableStructureApi api = SableStructureApi.get();
+
+                // 1) Root ship containing a CANNOT_PACK block (BEDROCK) must fail pack with PACK_FORBIDDEN_BLOCK
+                UUID shipId = UUID.randomUUID();
+                ServerSubLevel ship = env.createPopulatedShip(
+                        env.overworld, shipId, 2, 2, 4, "TaggedShip",
+                        new Vector3d(0.0, 80.0, 0.0), new Vector3d(), new Vector3d());
+                ChunkPos globalChunk = ship.getPlot().toGlobal(new ChunkPos(0, 0));
+                LevelChunk chunk = ship.getPlot().getChunk(new ChunkPos(0, 0));
+                assertNotNull(chunk);
+                int secIdx = env.overworld.getSectionIndex(64);
+                BlockPos bedrockPos = new BlockPos(globalChunk.getMinBlockX() + 6, 64 + 4, globalChunk.getMinBlockZ() + 7);
+                chunk.getSections()[secIdx].setBlockState(6, 4, 7, Blocks.BEDROCK.defaultBlockState(), false);
+                chunk.getSections()[secIdx].recalcBlockCounts();
+
+                CompletableFuture<MigrationResult> packBlocked = api.pack(PackRequest.of(Level.OVERWORLD, shipId));
+                env.pumpTicks(3);
+                MigrationResult blockedRes = packBlocked.getNow(null);
+                assertNotNull(blockedRes);
+                assertEquals(MigrationStatus.PACK_FORBIDDEN_BLOCK, blockedRes.status());
+                assertEquals(shipId, blockedRes.primarySubLevelId());
+                assertEquals(bedrockPos, blockedRes.blockingPos());
+                assertNotNull(env.overworld.container.getSubLevel(shipId), "Blocked ship must remain live");
+
+                // 2) Replace BEDROCK with STONE while leaving BEDROCK in the section palette -> pack must succeed
+                chunk.getSections()[secIdx].setBlockState(6, 4, 7, Blocks.STONE.defaultBlockState(), false);
+                chunk.getSections()[secIdx].recalcBlockCounts();
+                assertTrue(chunk.getSections()[secIdx].maybeHas(s -> s.is(SableStructureTags.CANNOT_PACK)),
+                        "Section palette should still retain stale BEDROCK entry");
+
+                // 3) Connected child containing CANNOT_TELEPORT (OBSIDIAN) must block teleporting the root
+                UUID childId = UUID.randomUUID();
+                ServerSubLevel child = env.createPopulatedShip(
+                        env.overworld, childId, 3, 2, 4, "TaggedChild",
+                        new Vector3d(10.0, 80.0, 0.0), new Vector3d(), new Vector3d());
+                ChunkPos childChunkPos = child.getPlot().toGlobal(new ChunkPos(0, 0));
+                LevelChunk childChunk = child.getPlot().getChunk(new ChunkPos(0, 0));
+                assertNotNull(childChunk);
+                BlockPos obsidianPos = new BlockPos(childChunkPos.getMinBlockX() + 2, 64 + 3, childChunkPos.getMinBlockZ() + 5);
+                childChunk.getSections()[secIdx].setBlockState(2, 3, 5, Blocks.OBSIDIAN.defaultBlockState(), false);
+                childChunk.getSections()[secIdx].recalcBlockCounts();
+
+                SableStructureApi.registerConnectivityContributor(new StructureConnectivityContributor() {
+                    @Override public String modId() { return "test_tag_link"; }
+                    @Override public void collectEdges(ServerLevel level, ServerSubLevel source, MigrationQuery query, EdgeSink sink) {
+                        if (source.getUniqueId().equals(shipId)) {
+                            sink.acceptSubLevel(childId, EdgeKind.RIGID_COMPONENT, 0L);
+                        }
+                    }
+                });
+
+                CompletableFuture<MigrationResult> tpBlocked = api.teleport(
+                        TeleportRequest.of(Level.OVERWORLD, shipId, Level.OVERWORLD, new Vector3d(200.0, 90.0, 200.0)));
+                env.pumpTicks(3);
+                MigrationResult tpRes = tpBlocked.getNow(null);
+                assertNotNull(tpRes);
+                assertEquals(MigrationStatus.TELEPORT_FORBIDDEN_BLOCK, tpRes.status());
+                assertEquals(childId, tpRes.primarySubLevelId());
+                assertEquals(obsidianPos, tpRes.blockingPos());
+
+                // 4) Pack the root alone (includeConnected=false) now that BEDROCK was removed -> succeeds despite stale palette
+                CompletableFuture<MigrationResult> packOk = api.pack(
+                        PackRequest.of(Level.OVERWORLD, shipId).withIncludeConnected(false));
+                env.pumpTicks(3);
+                MigrationResult packOkRes = packOk.getNow(null);
+                assertNotNull(packOkRes);
+                assertEquals(MigrationStatus.SUCCESS, packOkRes.status(), "Stale palette entry must not block packing");
+                assertNotNull(packOkRes.archiveId());
+            } finally {
+                BuiltInRegistries.BLOCK.bindTags(Map.of());
                 StructureMigrationEngine.onServerStopping(env.server);
                 StructureMigrationEngine.onServerStopped(env.server);
             }

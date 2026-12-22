@@ -1,8 +1,9 @@
 package com.moepus.sablebettertps.api.migration;
 
 /**
- * Policy governing {@link EdgeKind#DETACHABLE_TETHER} edges that cross outside the migrating
- * connected component (including tethers anchored to world terrain).
+ * Policy governing {@link com.moepus.sablebettertps.api.migration.spi.EdgeKind#DETACHABLE_TETHER}
+ * edges that cross outside the migrating connected component (including tethers anchored to world
+ * terrain).
  */
 public enum TetherPolicy {
     /**

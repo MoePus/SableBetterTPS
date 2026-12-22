@@ -1,5 +1,6 @@
-package com.moepus.sablebettertps.api.migration;
+package com.moepus.sablebettertps.api.migration.spi;
 
+import com.moepus.sablebettertps.api.migration.TetherPolicy;
 import dev.ryanhcode.sable.sublevel.ServerSubLevel;
 import java.util.UUID;
 import net.minecraft.server.level.ServerLevel;

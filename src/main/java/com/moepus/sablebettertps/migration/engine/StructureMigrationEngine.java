@@ -3,11 +3,12 @@ package com.moepus.sablebettertps.migration.engine;
 import com.moepus.sablebettertps.api.migration.MigrationResult;
 import com.moepus.sablebettertps.api.migration.MigrationStatus;
 import com.moepus.sablebettertps.api.migration.PackRequest;
-import com.moepus.sablebettertps.api.migration.PlotDelta;
 import com.moepus.sablebettertps.api.migration.SableStructureApi;
+import com.moepus.sablebettertps.api.migration.SableStructureTags;
 import com.moepus.sablebettertps.api.migration.StructureVisitor;
 import com.moepus.sablebettertps.api.migration.TeleportRequest;
 import com.moepus.sablebettertps.api.migration.UnpackRequest;
+import com.moepus.sablebettertps.api.migration.spi.PlotDelta;
 import com.moepus.sablebettertps.migration.math.PlotDeltaCalculator;
 import com.moepus.sablebettertps.migration.nbt.PlotNbtRemapper;
 import com.moepus.sablebettertps.migration.vault.InFlightTransferWal;
@@ -56,15 +57,21 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Predicate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.TicketType;
+import net.minecraft.tags.TagKey;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.storage.LevelResource;
 import org.jetbrains.annotations.Nullable;
 import org.joml.Quaterniond;
@@ -784,6 +791,16 @@ public final class StructureMigrationEngine implements SableStructureApi {
                 component.add(sub);
             }
 
+            ForbiddenBlockHit forbidden = findForbiddenBlock(component, SableStructureTags.CANNOT_TELEPORT);
+            if (forbidden != null) {
+                complete(MigrationResult.failure(
+                        MigrationStatus.TELEPORT_FORBIDDEN_BLOCK,
+                        "Structure contains a block forbidden from teleporting",
+                        forbidden.subLevelId(),
+                        forbidden.pos()));
+                return true;
+            }
+
             if (!areAllPlotEntitiesLoaded(srcLevel, component) || !isDestinationTicking(dstLevel, dstChunk)) {
                 if (hydrationTicks++ < MAX_HYDRATION_TICKS) {
                     return false;
@@ -1126,6 +1143,16 @@ public final class StructureMigrationEngine implements SableStructureApi {
                     return true;
                 }
                 component.add(sub);
+            }
+
+            ForbiddenBlockHit forbidden = findForbiddenBlock(component, SableStructureTags.CANNOT_PACK);
+            if (forbidden != null) {
+                complete(MigrationResult.failure(
+                        MigrationStatus.PACK_FORBIDDEN_BLOCK,
+                        "Structure contains a block forbidden from packing",
+                        forbidden.subLevelId(),
+                        forbidden.pos()));
+                return true;
             }
 
             if (!areAllPlotEntitiesLoaded(srcLevel, component)) {
@@ -1505,5 +1532,49 @@ public final class StructureMigrationEngine implements SableStructureApi {
             }
             return true;
         }
+    }
+
+    record ForbiddenBlockHit(UUID subLevelId, BlockPos pos) {}
+
+    /**
+     * Two-phase tag check across every sub-level in {@code component}:
+     * first skips sections whose palette cannot contain {@code tag}, then scans matching sections
+     * voxel-by-voxel so stale palette entries or global palettes never cause false positives.
+     */
+    static @Nullable ForbiddenBlockHit findForbiddenBlock(List<ServerSubLevel> component, TagKey<Block> tag) {
+        Predicate<BlockState> predicate = state -> state.is(tag);
+        for (int c = 0, cn = component.size(); c < cn; c++) {
+            ServerSubLevel sub = component.get(c);
+            for (PlotChunkHolder holder : sub.getPlot().getLoadedChunks()) {
+                LevelChunk chunk = holder.getChunk();
+                if (chunk == null) {
+                    continue;
+                }
+                int minSection = chunk.getMinSection();
+                int chunkMinX = chunk.getPos().getMinBlockX();
+                int chunkMinZ = chunk.getPos().getMinBlockZ();
+                LevelChunkSection[] sections = chunk.getSections();
+                for (int i = 0; i < sections.length; i++) {
+                    LevelChunkSection section = sections[i];
+                    if (section == null || section.hasOnlyAir() || !section.maybeHas(predicate)) {
+                        continue;
+                    }
+                    int sectionBaseY = (minSection + i) << 4;
+                    for (int y = 0; y < 16; y++) {
+                        for (int z = 0; z < 16; z++) {
+                            for (int x = 0; x < 16; x++) {
+                                if (section.getBlockState(x, y, z).is(tag)) {
+                                    return new ForbiddenBlockHit(
+                                            sub.getUniqueId(),
+                                            new BlockPos(chunkMinX + x, sectionBaseY + y, chunkMinZ + z)
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return null;
     }
 }

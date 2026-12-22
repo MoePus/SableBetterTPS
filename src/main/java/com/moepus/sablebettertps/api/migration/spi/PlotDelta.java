@@ -1,4 +1,4 @@
-package com.moepus.sablebettertps.api.migration;
+package com.moepus.sablebettertps.api.migration.spi;
 
 import net.minecraft.core.BlockPos;
 
