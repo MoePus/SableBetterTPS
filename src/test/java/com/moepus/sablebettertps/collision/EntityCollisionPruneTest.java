@@ -57,7 +57,10 @@ class EntityCollisionPruneTest {
 
     static void verifyBytecode(Path dir) throws Exception {
         var node = WovenClasses.bytecode(SubLevelEntityCollision.class);
-        assertCallInPrefix(node, "collide", Math.class, "min", "(II)I");
+        // Sable 2.0.6 uses Math.min(II)I while 2.0.7 uses Math.clamp(JII)I for substep clamping
+        boolean hasSubstepClamp = hasCallInPrefix(node, "collide", Math.class, "clamp", "(JII)I")
+                || hasCallInPrefix(node, "collide", Math.class, "min", "(II)I");
+        assertTrue(hasSubstepClamp, "collide* -> Math.clamp(JII)I or Math.min(II)I");
         assertCallInPrefix(node, "collide", ActiveSableCompanion.class, "getVehicleSubLevel",
                 "(Lnet/minecraft/world/entity/Entity;)Ldev/ryanhcode/sable/sublevel/SubLevel;");
         assertCallInPrefix(node, "collide", LevelAccelerator.class, "getBlockState",
@@ -88,15 +91,19 @@ class EntityCollisionPruneTest {
                 "Woven collide must not allocate CallbackInfoReturnable or MixinExtras LocalRef");
     }
 
-    private static void assertCallInPrefix(
+    private static boolean hasCallInPrefix(
             org.objectweb.asm.tree.ClassNode node, String prefix, Class<?> owner, String name, String desc) {
-        assertTrue(node.methods.stream()
+        return node.methods.stream()
                 .filter(m -> m.name.startsWith(prefix))
                 .flatMap(m -> Arrays.stream(m.instructions.toArray()))
                 .anyMatch(i -> i instanceof org.objectweb.asm.tree.MethodInsnNode c
                         && c.owner.equals(org.objectweb.asm.Type.getInternalName(owner))
-                        && c.name.equals(name) && c.desc.equals(desc)),
-                prefix + "* -> " + name + desc);
+                        && c.name.equals(name) && c.desc.equals(desc));
+    }
+
+    private static void assertCallInPrefix(
+            org.objectweb.asm.tree.ClassNode node, String prefix, Class<?> owner, String name, String desc) {
+        assertTrue(hasCallInPrefix(node, prefix, owner, name, desc), prefix + "* -> " + name + desc);
     }
 
     static void verifyTrajectoryPruning(Path dir) throws Exception {

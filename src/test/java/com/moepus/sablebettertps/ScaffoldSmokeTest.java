@@ -104,11 +104,12 @@ class ScaffoldSmokeTest {
             var config = new com.electronwill.nightconfig.toml.TomlParser().parse(stream);
             List<com.electronwill.nightconfig.core.Config> deps = config.get("dependencies.sablebettertps");
             var sable = deps.stream().filter(d -> "sable".equals(d.get("modId"))).findFirst().orElseThrow();
-            assertEquals("[2.0.6]", sable.get("versionRange"));
+            assertEquals("[2.0.6,2.0.8)", sable.get("versionRange"));
             var sableRange = org.apache.maven.artifact.versioning.VersionRange.createFromVersionSpec(sable.get("versionRange"));
             assertTrue(sableRange.containsVersion(new org.apache.maven.artifact.versioning.DefaultArtifactVersion("2.0.6")));
+            assertTrue(sableRange.containsVersion(new org.apache.maven.artifact.versioning.DefaultArtifactVersion("2.0.7")));
             assertFalse(sableRange.containsVersion(new org.apache.maven.artifact.versioning.DefaultArtifactVersion("2.0.5")));
-            assertFalse(sableRange.containsVersion(new org.apache.maven.artifact.versioning.DefaultArtifactVersion("2.0.7")));
+            assertFalse(sableRange.containsVersion(new org.apache.maven.artifact.versioning.DefaultArtifactVersion("2.0.8")));
             for (String id : List.of("sablecat", "fucksable")) {
                 var dep = deps.stream().filter(d -> id.equals(d.get("modId"))).findFirst().orElseThrow();
                 assertEquals("incompatible", dep.get("type"));

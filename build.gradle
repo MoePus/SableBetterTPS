@@ -24,7 +24,7 @@ configurations {
     publishedMods { canBeConsumed = false; canBeResolved = true; transitive = false }
 }
 dependencies {
-    publishedMods 'curse.maven:sable-1312371:9043865'
+    publishedMods 'curse.maven:sable-1312371:10459668'
     publishedMods 'curse.maven:create-328085:7963363'
 }
 def nested = tasks.register('extractModLibraries', Sync) {

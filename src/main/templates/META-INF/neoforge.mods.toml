@@ -29,7 +29,7 @@ side = "BOTH"
 [[dependencies."${mod_id}"]]
 modId = "sable"
 type = "required"
-versionRange = "[2.0.6]"
+versionRange = "[2.0.6,2.0.8)"
 ordering = "AFTER"
 side = "BOTH"
 

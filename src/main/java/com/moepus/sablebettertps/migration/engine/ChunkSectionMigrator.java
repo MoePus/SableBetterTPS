@@ -219,7 +219,16 @@ public final class ChunkSectionMigrator {
                     blockCount += countNonAirBlocks(sec);
                     sectionsByAbsY.put(absY, sec.getStates().copy());
                 }
-                if (sectionsByAbsY.isEmpty() && chunk.getBlockEntities().isEmpty()) {
+                ListTag blockTicks = saveBlockTicks(chunk, gameTime);
+                ListTag fluidTicks = saveFluidTicks(chunk, gameTime);
+                CompoundTag attachmentsTag = captureChunkAttachments(srcLevel, chunk);
+                ListTag auxLightsTag = captureAuxLights(srcLevel, chunk);
+                if (sectionsByAbsY.isEmpty()
+                        && chunk.getBlockEntities().isEmpty()
+                        && blockTicks.isEmpty()
+                        && fluidTicks.isEmpty()
+                        && attachmentsTag == null
+                        && auxLightsTag == null) {
                     continue;
                 }
 
@@ -231,10 +240,6 @@ public final class ChunkSectionMigrator {
                     beTags.add(be.saveWithFullMetadata(srcLevel.registryAccess()));
                 }
 
-                ListTag blockTicks = saveBlockTicks(chunk, gameTime);
-                ListTag fluidTicks = saveFluidTicks(chunk, gameTime);
-                CompoundTag attachmentsTag = captureChunkAttachments(srcLevel, chunk);
-                ListTag auxLightsTag = captureAuxLights(srcLevel, chunk);
                 liveChunks.add(new LiveChunkSnapshot(
                         localPos.x, localPos.z, sectionsByAbsY, beTags, blockTicks, fluidTicks,
                         attachmentsTag, auxLightsTag));
@@ -325,7 +330,16 @@ public final class ChunkSectionMigrator {
                     secTag.put("block_states", encoded);
                     sectionsByAbsY.put(absY, secTag);
                 }
-                if (sectionsByAbsY.isEmpty() && chunk.getBlockEntities().isEmpty()) {
+                List<CompoundTag> blockTicks = toCompoundList(saveBlockTicks(chunk, gameTime));
+                List<CompoundTag> fluidTicks = toCompoundList(saveFluidTicks(chunk, gameTime));
+                CompoundTag attachmentsTag = captureChunkAttachments(srcLevel, chunk);
+                ListTag auxLightsTag = captureAuxLights(srcLevel, chunk);
+                if (sectionsByAbsY.isEmpty()
+                        && chunk.getBlockEntities().isEmpty()
+                        && blockTicks.isEmpty()
+                        && fluidTicks.isEmpty()
+                        && attachmentsTag == null
+                        && auxLightsTag == null) {
                     continue;
                 }
 
@@ -337,19 +351,15 @@ public final class ChunkSectionMigrator {
                     beTags.add(be.saveWithFullMetadata(srcLevel.registryAccess()));
                 }
 
-                List<CompoundTag> blockTicks = toCompoundList(saveBlockTicks(chunk, gameTime));
-                List<CompoundTag> fluidTicks = toCompoundList(saveFluidTicks(chunk, gameTime));
                 archivedChunks.add(new ArchivedChunk(
                         localPos.x, localPos.z, sectionsByAbsY, beTags, blockTicks, fluidTicks));
 
-                CompoundTag attachmentsTag = captureChunkAttachments(srcLevel, chunk);
-                ListTag auxLightsTag = captureAuxLights(srcLevel, chunk);
-                if (attachmentsTag != null || (auxLightsTag != null && !auxLightsTag.isEmpty())) {
+                if (attachmentsTag != null || auxLightsTag != null) {
                     var extra = new CompoundTag();
                     if (attachmentsTag != null) {
                         extra.put("attachments", attachmentsTag);
                     }
-                    if (auxLightsTag != null && !auxLightsTag.isEmpty()) {
+                    if (auxLightsTag != null) {
                         extra.put("aux_lights", auxLightsTag);
                     }
                     chunkExtrasTag.put(Long.toString(localPos.toLong()), extra);
@@ -947,13 +957,8 @@ public final class ChunkSectionMigrator {
     }
 
     private static @Nullable CompoundTag captureChunkAttachments(ServerLevel level, LevelChunk chunk) {
-        try {
-            CompoundTag tag = chunk.writeAttachmentsToNBT(level.registryAccess());
-            return (tag == null || tag.isEmpty()) ? null : tag;
-        } catch (Throwable ex) {
-            LOGGER.warn("Failed capturing chunk attachments at {}", chunk.getPos(), ex);
-            return null;
-        }
+        CompoundTag tag = chunk.writeAttachmentsToNBT(level.registryAccess());
+        return (tag == null || tag.isEmpty()) ? null : tag;
     }
 
     private static void restoreChunkAttachments(
@@ -965,27 +970,18 @@ public final class ChunkSectionMigrator {
         if (attachmentsTag == null || attachmentsTag.isEmpty()) {
             return;
         }
-        try {
-            CompoundTag copy = attachmentsTag.copy();
-            PlotNbtRemapper.remap(copy, groupLookup);
-            chunk.readAttachmentsFromNBT(level.registryAccess(), copy);
-        } catch (Throwable ex) {
-            LOGGER.warn("Failed restoring chunk attachments at {}", chunk.getPos(), ex);
-        }
+        CompoundTag copy = attachmentsTag.copy();
+        PlotNbtRemapper.remap(copy, groupLookup);
+        chunk.readAttachmentsFromNBT(level.registryAccess(), copy);
     }
 
     private static @Nullable ListTag captureAuxLights(ServerLevel level, LevelChunk chunk) {
-        try {
-            LevelChunkAuxiliaryLightManager aux = chunk.getAuxLightManager(chunk.getPos());
-            if (aux == null) {
-                return null;
-            }
-            ListTag tag = aux.serializeNBT(level.registryAccess());
-            return (tag == null || tag.isEmpty()) ? null : tag;
-        } catch (Throwable ex) {
-            LOGGER.warn("Failed capturing auxiliary lights at {}", chunk.getPos(), ex);
+        LevelChunkAuxiliaryLightManager aux = chunk.getAuxLightManager(chunk.getPos());
+        if (aux == null) {
             return null;
         }
+        ListTag tag = aux.serializeNBT(level.registryAccess());
+        return (tag == null || tag.isEmpty()) ? null : tag;
     }
 
     private static void restoreAuxLights(
@@ -997,23 +993,19 @@ public final class ChunkSectionMigrator {
         if (auxLightsTag == null || auxLightsTag.isEmpty()) {
             return;
         }
-        try {
-            LevelChunkAuxiliaryLightManager aux = chunk.getAuxLightManager(chunk.getPos());
-            if (aux == null) {
-                return;
-            }
-            var translated = new ListTag();
-            for (int i = 0; i < auxLightsTag.size(); i++) {
-                CompoundTag entry = auxLightsTag.getCompound(i).copy();
-                if (!delta.isZero() && entry.contains("pos", Tag.TAG_LONG)) {
-                    entry.putLong("pos", delta.translatePackedBlockPos(entry.getLong("pos")));
-                }
-                translated.add(entry);
-            }
-            aux.deserializeNBT(level.registryAccess(), translated);
-        } catch (Throwable ex) {
-            LOGGER.warn("Failed restoring auxiliary lights at {}", chunk.getPos(), ex);
+        LevelChunkAuxiliaryLightManager aux = chunk.getAuxLightManager(chunk.getPos());
+        if (aux == null) {
+            return;
         }
+        var translated = new ListTag();
+        for (int i = 0; i < auxLightsTag.size(); i++) {
+            CompoundTag entry = auxLightsTag.getCompound(i).copy();
+            if (!delta.isZero() && entry.contains("pos", Tag.TAG_LONG)) {
+                entry.putLong("pos", delta.translatePackedBlockPos(entry.getLong("pos")));
+            }
+            translated.add(entry);
+        }
+        aux.deserializeNBT(level.registryAccess(), translated);
     }
 
     private static ListTag saveBlockTicks(LevelChunk chunk, long gameTime) {

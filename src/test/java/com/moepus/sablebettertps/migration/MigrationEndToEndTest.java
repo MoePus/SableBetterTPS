@@ -171,6 +171,11 @@ final class MigrationEndToEndTest {
         WovenClasses.run(getClass(), "runForbiddenBlockTagsE2E", dir);
     }
 
+    @Test
+    void airOnlyChunkWithAuxLightPreservedAndAttachmentFailureAbortsMigration(@TempDir Path dir) throws Throwable {
+        WovenClasses.run(getClass(), "runAirOnlyChunkAuxLightAndFailureRollbackE2E", dir);
+    }
+
     // -------------------------------------------------------------------------
     // (a) Pack -> Unpack cross-dimension + PlotDelta + Contributor + Anti-dupe
     // -------------------------------------------------------------------------
@@ -732,6 +737,112 @@ final class MigrationEndToEndTest {
                 assertNotNull(packOkRes.archiveId());
             } finally {
                 BuiltInRegistries.BLOCK.bindTags(Map.of());
+                StructureMigrationEngine.onServerStopping(env.server);
+                StructureMigrationEngine.onServerStopped(env.server);
+            }
+        }
+    }
+
+    static void runAirOnlyChunkAuxLightAndFailureRollbackE2E(Path worldRoot) throws Exception {
+        try (var env = new E2EEnvironment(worldRoot)) {
+            StructureMigrationEngine.onServerStarted(env.server);
+            try {
+                SableStructureApi api = SableStructureApi.get();
+                UUID shipId = UUID.randomUUID();
+                ServerSubLevel ship = env.createPopulatedShip(
+                        env.overworld, shipId, 0, 0, 4, "AuxLightShip",
+                        new Vector3d(10.0, 80.0, 10.0), new Vector3d(), new Vector3d());
+
+                // Add an all-air chunk at local (1, 0) with no block entities, only an auxiliary light
+                ChunkPos airLocal = new ChunkPos(1, 0);
+                ChunkPos airGlobal = ship.getPlot().toGlobal(airLocal);
+                Registry<Biome> biomeReg = env.registryAccess.registryOrThrow(Registries.BIOME);
+                Holder<Biome> plains = biomeReg.getHolderOrThrow(Biomes.PLAINS);
+                LevelChunkSection[] emptySections = new LevelChunkSection[env.overworld.getSectionsCount()];
+                for (int i = 0; i < emptySections.length; i++) {
+                    emptySections[i] = new LevelChunkSection(
+                            new PalettedContainer<>(Block.BLOCK_STATE_REGISTRY, Blocks.AIR.defaultBlockState(), PalettedContainer.Strategy.SECTION_STATES),
+                            new PalettedContainer<>(biomeReg.asHolderIdMap(), plains, PalettedContainer.Strategy.SECTION_BIOMES));
+                }
+                LevelChunk airChunk = new LevelChunk(env.overworld, airGlobal, UpgradeData.EMPTY,
+                        new LevelChunkTicks<>(), new LevelChunkTicks<>(), 0L, emptySections, null, null);
+                BlockPos srcLightPos = new BlockPos(airGlobal.getMinBlockX() + 3, 72, airGlobal.getMinBlockZ() + 5);
+                var auxInitList = new net.minecraft.nbt.ListTag();
+                var auxInitEntry = new CompoundTag();
+                auxInitEntry.putLong("pos", srcLightPos.asLong());
+                auxInitEntry.putByte("level", (byte) 12);
+                auxInitList.add(auxInitEntry);
+                airChunk.getAuxLightManager(airGlobal).deserializeNBT(env.registryAccess, auxInitList);
+                ship.getPlot().addChunkHolder(airLocal, PlotChunkHolder.create(env.overworld, airGlobal, ship.getPlot().getLightEngine(), airChunk), true);
+
+                // 1) Cross-dimension teleport must preserve the air-only chunk and its shifted aux light
+                CompletableFuture<MigrationResult> tpFuture = api.teleport(
+                        TeleportRequest.of(Level.OVERWORLD, shipId, Level.NETHER, new Vector3d(50.0, 80.0, 50.0)));
+                env.pumpTicks(4);
+                MigrationResult tpRes = tpFuture.getNow(null);
+                assertNotNull(tpRes);
+                assertEquals(MigrationStatus.SUCCESS, tpRes.status(), "teleport failed: " + tpRes.message());
+
+                ServerSubLevel netherShip = (ServerSubLevel) env.nether.container.getSubLevel(shipId);
+                assertNotNull(netherShip);
+                LevelChunk netherAirChunk = netherShip.getPlot().getChunk(airLocal);
+                assertNotNull(netherAirChunk, "Air-only chunk with aux light must survive cross-dim teleport");
+                ChunkPos netherAirGlobal = netherShip.getPlot().toGlobal(airLocal);
+                BlockPos netherLightPos = new BlockPos(netherAirGlobal.getMinBlockX() + 3, 72, netherAirGlobal.getMinBlockZ() + 5);
+                assertEquals(12, netherAirChunk.getAuxLightManager(netherAirGlobal).getLightAt(netherLightPos));
+
+                // 2) Pack -> Unpack back to Overworld must also preserve the air-only chunk and aux light
+                CompletableFuture<MigrationResult> packFuture = api.pack(PackRequest.of(Level.NETHER, shipId));
+                env.pumpTicks(4);
+                MigrationResult packRes = packFuture.getNow(null);
+                assertNotNull(packRes);
+                assertEquals(MigrationStatus.SUCCESS, packRes.status(), "pack failed: " + packRes.message());
+                assertNotNull(packRes.archiveId());
+
+                CompletableFuture<MigrationResult> unpackFuture = api.unpack(
+                        UnpackRequest.of(packRes.archiveId(), Level.OVERWORLD, new Vector3d(20.0, 80.0, 20.0)));
+                env.pumpTicks(4);
+                MigrationResult unpackRes = unpackFuture.getNow(null);
+                assertNotNull(unpackRes);
+                assertEquals(MigrationStatus.SUCCESS, unpackRes.status(), "unpack failed: " + unpackRes.message());
+
+                ServerSubLevel unpackedShip = (ServerSubLevel) env.overworld.container.getSubLevel(shipId);
+                assertNotNull(unpackedShip);
+                LevelChunk unpackedAirChunk = unpackedShip.getPlot().getChunk(airLocal);
+                assertNotNull(unpackedAirChunk, "Air-only chunk with aux light must survive pack/unpack");
+                ChunkPos unpackedAirGlobal = unpackedShip.getPlot().toGlobal(airLocal);
+                BlockPos unpackedLightPos = new BlockPos(unpackedAirGlobal.getMinBlockX() + 3, 72, unpackedAirGlobal.getMinBlockZ() + 5);
+                assertEquals(12, unpackedAirChunk.getAuxLightManager(unpackedAirGlobal).getLightAt(unpackedLightPos));
+
+                // 3) Failing attachment serialization must abort migration and keep source ship intact
+                UUID failShipId = UUID.randomUUID();
+                ServerSubLevel failShip = env.createPopulatedShip(
+                        env.overworld, failShipId, 5, 5, 4, "FailingAttachmentShip",
+                        new Vector3d(30.0, 80.0, 30.0), new Vector3d(), new Vector3d());
+                ChunkPos badLocal = new ChunkPos(2, 0);
+                ChunkPos badGlobal = failShip.getPlot().toGlobal(badLocal);
+                LevelChunkSection[] badSections = new LevelChunkSection[env.overworld.getSectionsCount()];
+                for (int i = 0; i < badSections.length; i++) {
+                    badSections[i] = new LevelChunkSection(
+                            new PalettedContainer<>(Block.BLOCK_STATE_REGISTRY, Blocks.AIR.defaultBlockState(), PalettedContainer.Strategy.SECTION_STATES),
+                            new PalettedContainer<>(biomeReg.asHolderIdMap(), plains, PalettedContainer.Strategy.SECTION_BIOMES));
+                }
+                LevelChunk throwingChunk = new LevelChunk(env.overworld, badGlobal, UpgradeData.EMPTY,
+                        new LevelChunkTicks<>(), new LevelChunkTicks<>(), 0L, badSections, null, null) {
+                    @Override
+                    public net.neoforged.neoforge.common.world.LevelChunkAuxiliaryLightManager getAuxLightManager(ChunkPos pos) {
+                        throw new IllegalStateException("Simulated aux-light/attachment serialization failure");
+                    }
+                };
+                failShip.getPlot().addChunkHolder(badLocal, PlotChunkHolder.create(env.overworld, badGlobal, failShip.getPlot().getLightEngine(), throwingChunk), true);
+
+                CompletableFuture<MigrationResult> failPack = api.pack(PackRequest.of(Level.OVERWORLD, failShipId));
+                env.pumpTicks(4);
+                MigrationResult failRes = failPack.getNow(null);
+                assertNotNull(failRes);
+                assertFalse(failRes.isSuccess(), "Attachment capture failure must fail migration instead of silently committing");
+                assertNotNull(env.overworld.container.getSubLevel(failShipId), "Source ship must remain live after attachment failure");
+            } finally {
                 StructureMigrationEngine.onServerStopping(env.server);
                 StructureMigrationEngine.onServerStopped(env.server);
             }
