@@ -92,6 +92,10 @@ public final class StructureVaultStore {
         return activeArchives.contains(archiveId);
     }
 
+    public synchronized Set<UUID> listActiveArchives() {
+        return Set.copyOf(activeArchives);
+    }
+
     public synchronized int activeCount() {
         return activeArchives.size();
     }

@@ -422,7 +422,7 @@ public final class ChunkSectionMigrator {
             int dstPlotX,
             int dstPlotZ,
             PlotDelta delta,
-            PlotNbtRemapper.PlotLookup groupLookup,
+            GroupStaging groupLookup,
             Map<UUID, SubLevelSchematicSerializationContext.SchematicMapping> groupMappings,
             LiveSubLevelSnapshot snapshot,
             Pose3dc rootOldPose,
@@ -437,6 +437,7 @@ public final class ChunkSectionMigrator {
         Pose3d initialPose = makePose(initialWorldPos, memberTargetOri, new Vector3d());
         ServerSubLevel dstSub = (ServerSubLevel) dstContainer.allocateSubLevel(
                 snapshot.subLevelUuid(), dstPlotX, dstPlotZ, initialPose);
+        groupLookup.allocated(dstSub);
         ServerLevelPlot dstPlot = dstSub.getPlot();
         Registry<Biome> biomeRegistry = dstLevel.registryAccess().registryOrThrow(Registries.BIOME);
         Holder<Biome> defaultBiome = biomeRegistry.getHolderOrThrow(Biomes.PLAINS);
@@ -480,7 +481,7 @@ public final class ChunkSectionMigrator {
                 Heightmap.primeHeightmaps(dstChunk, ChunkStatus.FULL.heightmapsAfter());
                 restoreChunkAttachments(dstLevel, dstChunk, chunkSnap.attachmentsTag(), groupLookup);
                 restoreAuxLights(dstLevel, dstChunk, chunkSnap.auxLightsTag(), delta);
-                loadTranslatedBlockEntities(dstLevel, dstChunk, chunkSnap.blockEntities(), delta, groupLookup);
+                loadTranslatedBlockEntities(dstLevel, dstChunk, chunkSnap.blockEntities(), delta, groupLookup, dstSub.getUniqueId());
 
                 PlotChunkHolder holder = PlotChunkHolder.create(dstLevel, globalPos, dstPlot.getLightEngine(), dstChunk);
                 dstPlot.addChunkHolder(localPos, holder, true);
@@ -522,7 +523,7 @@ public final class ChunkSectionMigrator {
             int dstPlotX,
             int dstPlotZ,
             PlotDelta delta,
-            PlotNbtRemapper.PlotLookup groupLookup,
+            GroupStaging groupLookup,
             Map<UUID, SubLevelSchematicSerializationContext.SchematicMapping> groupMappings,
             ArchivedSubLevel archived,
             Pose3dc rootOldPose,
@@ -538,6 +539,7 @@ public final class ChunkSectionMigrator {
         Pose3d initialPose = makePose(initialWorldPos, memberTargetOri, new Vector3d());
         ServerSubLevel dstSub = (ServerSubLevel) dstContainer.allocateSubLevel(
                 archived.subLevelUuid(), dstPlotX, dstPlotZ, initialPose);
+        groupLookup.allocated(dstSub);
         ServerLevelPlot dstPlot = dstSub.getPlot();
         Registry<Biome> biomeRegistry = dstLevel.registryAccess().registryOrThrow(Registries.BIOME);
         Holder<Biome> defaultBiome = biomeRegistry.getHolderOrThrow(Biomes.PLAINS);
@@ -599,7 +601,7 @@ public final class ChunkSectionMigrator {
                         }
                     }
                 }
-                loadTranslatedBlockEntities(dstLevel, dstChunk, chunkSnap.blockEntities(), delta, groupLookup);
+                loadTranslatedBlockEntities(dstLevel, dstChunk, chunkSnap.blockEntities(), delta, groupLookup, dstSub.getUniqueId());
 
                 PlotChunkHolder holder = PlotChunkHolder.create(dstLevel, globalPos, dstPlot.getLightEngine(), dstChunk);
                 dstPlot.addChunkHolder(localPos, holder, true);
@@ -926,7 +928,8 @@ public final class ChunkSectionMigrator {
             LevelChunk dstChunk,
             List<CompoundTag> beTags,
             PlotDelta selfDelta,
-            PlotNbtRemapper.PlotLookup groupLookup
+            GroupStaging groupLookup,
+            UUID owner
     ) {
         if (beTags.isEmpty()) {
             return;
@@ -947,12 +950,14 @@ public final class ChunkSectionMigrator {
                 copy.putInt("y", origPos.getY() + dy);
                 copy.putInt("z", origPos.getZ() + dz);
             }
+            groupLookup.remap(owner, rawTag, copy);
             BlockPos newPos = BlockEntity.getPosFromTag(copy);
             BlockState state = dstChunk.getBlockState(newPos);
             BlockEntity be = BlockEntity.loadStatic(newPos, state, copy, dstLevel.registryAccess());
-            if (be != null) {
-                dstChunk.setBlockEntity(be);
+            if (be == null) {
+                throw new IllegalStateException("Could not restore block entity at " + newPos);
             }
+            dstChunk.setBlockEntity(be);
         }
     }
 

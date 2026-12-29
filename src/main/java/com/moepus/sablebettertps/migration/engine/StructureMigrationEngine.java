@@ -10,7 +10,6 @@ import com.moepus.sablebettertps.api.migration.TeleportRequest;
 import com.moepus.sablebettertps.api.migration.UnpackRequest;
 import com.moepus.sablebettertps.api.migration.spi.PlotDelta;
 import com.moepus.sablebettertps.migration.math.PlotDeltaCalculator;
-import com.moepus.sablebettertps.migration.nbt.PlotNbtRemapper;
 import com.moepus.sablebettertps.migration.vault.InFlightTransferWal;
 import com.moepus.sablebettertps.migration.vault.InFlightTransferWal.Operation;
 import com.moepus.sablebettertps.migration.vault.InFlightTransferWal.WalRecord;
@@ -38,7 +37,6 @@ import dev.ryanhcode.sable.sublevel.storage.SubLevelOccupancySavedData;
 import dev.ryanhcode.sable.sublevel.storage.SubLevelRemovalReason;
 import dev.ryanhcode.sable.sublevel.system.SubLevelPhysicsSystem;
 import dev.ryanhcode.sable.util.SableNBTUtils;
-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
@@ -57,6 +55,7 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
@@ -194,14 +193,36 @@ public final class StructureMigrationEngine implements SableStructureApi {
     }
 
     @Override
-    public CompletableFuture<MigrationResult> pack(PackRequest request) {
+    public CompletableFuture<MigrationResult> pack(PackRequest request,
+            Function<List<ServerSubLevel>, CompoundTag> authorize) {
+        Objects.requireNonNull(authorize, "authorize");
         Objects.requireNonNull(request, "request");
-        return enqueueSubLevelTask(request.subLevelId(), future -> new PackTask(request, future));
+        return enqueueSubLevelTask(request.subLevelId(), future -> new PackTask(request, authorize, future));
     }
 
     @Override
-    public CompletableFuture<MigrationResult> unpack(UnpackRequest request) {
-        Objects.requireNonNull(request, "request");
+    public boolean isMigrating(UUID id) {
+        return currentTask != null && currentTask.lockedSubLevels.contains(id);
+    }
+
+    @Override
+    public Set<UUID> archivedIds() {
+        return vaultStore.listActiveArchives();
+    }
+
+    private static CompoundTag metadata(StructureArchive archive) {
+        return archive.subLevels().getFirst().modData().getCompound(GroupStaging.METADATA).copy();
+    }
+
+    @Override
+    public Optional<CompoundTag> archiveMetadata(UUID archiveId) throws IOException {
+        return vaultStore.tryLoad(archiveId).map(StructureMigrationEngine::metadata);
+    }
+
+    @Override
+    public CompletableFuture<MigrationResult> unpack(UUID archiveId, Function<CompoundTag, UnpackRequest> authorize) {
+        Objects.requireNonNull(archiveId, "archiveId");
+        Objects.requireNonNull(authorize, "authorize");
         var future = new CompletableFuture<MigrationResult>();
         if (stopping) {
             future.complete(MigrationResult.failure(
@@ -214,14 +235,14 @@ public final class StructureMigrationEngine implements SableStructureApi {
                         MigrationStatus.PREFLIGHT_FAILED, "Server is shutting down"));
                 return future;
             }
-            if (!inFlightArchives.add(request.archiveId())) {
+            if (!inFlightArchives.add(archiveId)) {
                 future.complete(MigrationResult.failure(
                         MigrationStatus.ALREADY_IN_FLIGHT,
                         "Archive is already being unpacked"));
                 return future;
             }
-            var task = new UnpackTask(request, future);
-            task.lockedArchives.add(request.archiveId());
+            var task = new UnpackTask(archiveId, authorize, future);
+            task.lockedArchives.add(archiveId);
             taskQueue.add(task);
         }
         return future;
@@ -563,23 +584,6 @@ public final class StructureMigrationEngine implements SableStructureApi {
             idx = occupancy.nextClearBit(idx + 1);
         }
         return result;
-    }
-
-    private static PlotNbtRemapper.PlotLookup buildGroupLookup(
-            int[] srcRelPlotX,
-            int[] srcRelPlotZ,
-            List<PlotDelta> deltas
-    ) {
-        var map = new Long2ObjectOpenHashMap<PlotDelta>(deltas.size());
-        for (int i = 0; i < deltas.size(); i++) {
-            long key = packPlotKey(srcRelPlotX[i], srcRelPlotZ[i]);
-            map.put(key, deltas.get(i));
-        }
-        return (relX, relZ) -> map.get(packPlotKey(relX, relZ));
-    }
-
-    private static long packPlotKey(int relPlotX, int relPlotZ) {
-        return (((long) relPlotX) << 32) | (relPlotZ & 0xFFFF_FFFFL);
     }
 
     private static Map<UUID, SubLevelSchematicSerializationContext.SchematicMapping> buildGroupSchematicMappings(
@@ -960,7 +964,14 @@ public final class StructureMigrationEngine implements SableStructureApi {
                         srcLevel, srcContainer, sub, componentIds, engine.sharedQuery));
             }
 
-            PlotNbtRemapper.PlotLookup groupLookup = buildGroupLookup(srcRelXs, srcRelZs, deltas);
+            CompoundTag rootData = snapshots.getFirst().modData();
+            MigrationResult blocked = GroupStaging.capture(srcLevel, component, rootData,
+                    () -> snapshots.stream().flatMap(sub -> sub.chunks().stream()).flatMap(chunk -> chunk.blockEntities().stream()));
+            if (blocked != null) {
+                complete(blocked);
+                return true;
+            }
+            var groupLookup = new GroupStaging(dstLevel, false, componentIds, srcRelXs, srcRelZs, deltas);
             Map<UUID, SubLevelSchematicSerializationContext.SchematicMapping> groupMappings =
                     buildGroupSchematicMappings(componentIds, deltas, oldPoseList, rootOldPose, request.targetPosition(), deltaRot);
 
@@ -981,11 +992,12 @@ public final class StructureMigrationEngine implements SableStructureApi {
             }
 
             // Target staging
-            var stagedSubs = new ArrayList<ServerSubLevel>(count);
+            var stagedSubs = groupLookup.staged();
             var spawnedResidents = new ArrayList<Entity>();
             var newSubsById = new HashMap<UUID, ServerSubLevel>(count);
 
             try {
+                groupLookup.begin(rootData);
                 for (int i = 0; i < snapshots.size(); i++) {
                     ChunkSectionMigrator.LiveSubLevelSnapshot snap = snapshots.get(i);
                     int[] dstPlot = freePlots.get(i);
@@ -993,7 +1005,6 @@ public final class StructureMigrationEngine implements SableStructureApi {
                     ServerSubLevel staged = ChunkSectionMigrator.stageFromLiveSnapshot(
                             dstLevel, dstContainer, dstPlot[0], dstPlot[1], delta, groupLookup, groupMappings,
                             snap, rootOldPose, request.targetPosition(), deltaRot);
-                    stagedSubs.add(staged);
                     newSubsById.put(staged.getUniqueId(), staged);
                 }
 
@@ -1002,7 +1013,9 @@ public final class StructureMigrationEngine implements SableStructureApi {
                     spawnedResidents.addAll(EntityMigrationPipeline.spawnPlotResidents(
                             dstLevel, snapshots.get(i).plotResidents(), deltas.get(i), groupLookup));
                 }
+                groupLookup.finish();
             } catch (Throwable ex) {
+                groupLookup.rollback();
                 LOGGER.error("Target staging failed for teleport {}, rolling back", request.subLevelId(), ex);
                 for (Entity spawned : spawnedResidents) {
                     if (!spawned.isRemoved()) {
@@ -1021,6 +1034,10 @@ public final class StructureMigrationEngine implements SableStructureApi {
                 } catch (IOException walEx) {
                     LOGGER.error("Failed aborting WAL {}", txId, walEx);
                 }
+                // The destination observer used the same UUIDs while staging. Reinstate the
+                // still-live source entries after removing all provisional destination plots.
+                var directory = StructureDirectorySavedData.getOrCreate(engine.server);
+                for (var source : component) upsertDirectoryEntry(directory, srcLevel, source, componentIds);
                 complete(MigrationResult.failure(MigrationStatus.STAGE_FAILED, ex.getMessage(), request.subLevelId(), null));
                 return true;
             }
@@ -1068,6 +1085,7 @@ public final class StructureMigrationEngine implements SableStructureApi {
                 upsertDirectoryEntry(dir, dstLevel, staged, componentIds);
             }
 
+            groupLookup.committed();
             complete(MigrationResult.success(request.subLevelId(), null, stagedSubs.size(), movedEntities));
             return true;
         }
@@ -1080,9 +1098,13 @@ public final class StructureMigrationEngine implements SableStructureApi {
     private static final class PackTask extends PendingTask {
         final PackRequest request;
 
-        PackTask(PackRequest request, CompletableFuture<MigrationResult> future) {
+        final Function<List<ServerSubLevel>, CompoundTag> authorize;
+
+        PackTask(PackRequest request, Function<List<ServerSubLevel>, CompoundTag> authorize,
+                 CompletableFuture<MigrationResult> future) {
             super(future);
             this.request = request;
+            this.authorize = authorize;
         }
 
         @Override
@@ -1164,6 +1186,12 @@ public final class StructureMigrationEngine implements SableStructureApi {
                 return true;
             }
 
+            CompoundTag metadata = authorize.apply(List.copyOf(component));
+            if (metadata == null) {
+                complete(MigrationResult.failure(MigrationStatus.INVALID_REQUEST, "Pack authorization expired"));
+                return true;
+            }
+
             // Side-effect-free capture & durable atomic vault persistence
             List<UUID> componentIds = new ArrayList<>(resolution.componentIds());
             var capturedEntries = new ArrayList<ChunkSectionMigrator.CapturedArchiveEntry>(component.size());
@@ -1176,6 +1204,15 @@ public final class StructureMigrationEngine implements SableStructureApi {
                 archivedSubs.add(entry.archivedSubLevel());
                 totalBlocks += entry.archivedSubLevel().blockCount();
             }
+
+            CompoundTag rootData = archivedSubs.getFirst().modData();
+            MigrationResult blocked = GroupStaging.capture(srcLevel, component, rootData,
+                    () -> archivedSubs.stream().flatMap(sub -> sub.chunks().stream()).flatMap(chunk -> chunk.blockEntities().stream()));
+            if (blocked != null) {
+                complete(blocked);
+                return true;
+            }
+            if (!metadata.isEmpty()) rootData.put(GroupStaging.METADATA, metadata.copy());
 
             UUID archiveId = UUID.randomUUID();
             UUID txId = UUID.randomUUID();
@@ -1254,34 +1291,25 @@ public final class StructureMigrationEngine implements SableStructureApi {
     // -------------------------------------------------------------------------
 
     private static final class UnpackTask extends PendingTask {
-        final UnpackRequest request;
+        final UUID archiveId;
+        final Function<CompoundTag, UnpackRequest> authorize;
         @Nullable StructureArchive loadedArchive;
 
-        UnpackTask(UnpackRequest request, CompletableFuture<MigrationResult> future) {
+        UnpackTask(UUID archiveId, Function<CompoundTag, UnpackRequest> authorize, CompletableFuture<MigrationResult> future) {
             super(future);
-            this.request = request;
+            this.archiveId = archiveId;
+            this.authorize = authorize;
         }
 
         @Override
         boolean step(StructureMigrationEngine engine) {
-            ServerLevel dstLevel = engine.server.getLevel(request.targetDimension());
-            if (dstLevel == null) {
-                complete(MigrationResult.failure(MigrationStatus.INVALID_REQUEST, "Unknown target dimension"));
-                return true;
-            }
-            ServerSubLevelContainer dstContainer = SubLevelContainer.getContainer(dstLevel);
-            if (dstContainer == null) {
-                complete(MigrationResult.failure(MigrationStatus.PREFLIGHT_FAILED, "SubLevelContainer unavailable"));
-                return true;
-            }
-
             // Preflight
             if (loadedArchive == null) {
                 try {
-                    Optional<StructureArchive> opt = engine.vaultStore.tryLoad(request.archiveId());
+                    Optional<StructureArchive> opt = engine.vaultStore.tryLoad(archiveId);
                     if (opt.isEmpty()) {
                         complete(MigrationResult.failure(MigrationStatus.ARCHIVE_NOT_FOUND,
-                                "Archive not found or already consumed: " + request.archiveId()));
+                                "Archive not found or already consumed: " + archiveId));
                         return true;
                     }
                     loadedArchive = opt.get();
@@ -1295,6 +1323,22 @@ public final class StructureMigrationEngine implements SableStructureApi {
             }
 
             StructureArchive archive = loadedArchive;
+            UnpackRequest request = authorize.apply(metadata(archive));
+            if (request == null || !archiveId.equals(request.archiveId()) || !archiveId.equals(archive.archiveId())) {
+                complete(MigrationResult.failure(MigrationStatus.INVALID_REQUEST, "Unpack authorization expired"));
+                return true;
+            }
+            ServerLevel dstLevel = engine.server.getLevel(request.targetDimension());
+            if (dstLevel == null) {
+                complete(MigrationResult.failure(MigrationStatus.INVALID_REQUEST, "Unknown target dimension"));
+                return true;
+            }
+            ServerSubLevelContainer dstContainer = SubLevelContainer.getContainer(dstLevel);
+            if (dstContainer == null) {
+                complete(MigrationResult.failure(MigrationStatus.PREFLIGHT_FAILED, "SubLevelContainer unavailable"));
+                return true;
+            }
+
             if (!engine.tryLockAdditionalSubLevels(this, archive.subLevelUuids())) {
                 complete(MigrationResult.failure(MigrationStatus.ALREADY_IN_FLIGHT,
                         "One or more archived sub-level UUIDs are already in flight",
@@ -1392,22 +1436,22 @@ public final class StructureMigrationEngine implements SableStructureApi {
                     .mul(new Quaterniond(rootOldPose.orientation()).invert())
                     .normalize();
 
-            PlotNbtRemapper.PlotLookup groupLookup = buildGroupLookup(srcRelXs, srcRelZs, deltas);
+            var groupLookup = new GroupStaging(dstLevel, true, archive.subLevelUuids(), srcRelXs, srcRelZs, deltas);
             Map<UUID, SubLevelSchematicSerializationContext.SchematicMapping> groupMappings =
                     buildGroupSchematicMappings(archive.subLevelUuids(), deltas, oldPoseList,
                             rootOldPose, request.targetPosition(), deltaRot);
 
-            var stagedSubs = new ArrayList<ServerSubLevel>(count);
+            var stagedSubs = groupLookup.staged();
             var spawnedResidents = new ArrayList<Entity>();
 
             try {
+                groupLookup.begin(archivedSubs.getFirst().modData());
                 for (int i = 0; i < count; i++) {
                     ArchivedSubLevel archived = archivedSubs.get(i);
                     int[] dstPlot = freePlots.get(i);
-                    ServerSubLevel staged = ChunkSectionMigrator.stageFromArchive(
+                    ChunkSectionMigrator.stageFromArchive(
                             dstLevel, dstContainer, dstPlot[0], dstPlot[1], deltas.get(i), groupLookup, groupMappings,
                             archived, rootOldPose, oldPoseList.get(i), request.targetPosition(), deltaRot);
-                    stagedSubs.add(staged);
                 }
 
                 // Materialize archived plot-resident entities only after all sub-levels are staged
@@ -1425,7 +1469,12 @@ public final class StructureMigrationEngine implements SableStructureApi {
                     spawnedResidents.addAll(EntityMigrationPipeline.spawnPlotResidents(
                             dstLevel, residents, deltas.get(i), groupLookup));
                 }
+                groupLookup.finish();
+                if (!engine.vaultStore.stageUnlink(archiveId)) {
+                    throw new IOException("Archive was already consumed: " + archiveId);
+                }
             } catch (Throwable ex) {
+                groupLookup.rollback();
                 LOGGER.error("Target staging failed for unpack {}, rolling back", archive.archiveId(), ex);
                 for (Entity spawned : spawnedResidents) {
                     if (!spawned.isRemoved()) {
@@ -1449,23 +1498,11 @@ public final class StructureMigrationEngine implements SableStructureApi {
                 return true;
             }
 
-            // Commit boundary & staged archive unlink
+            // The vault entry is now durably inaccessible.
             try {
-                if (!engine.vaultStore.stageUnlink(archive.archiveId())) {
-                    for (Entity spawned : spawnedResidents) {
-                        if (!spawned.isRemoved()) spawned.discard();
-                    }
-                    for (int i = stagedSubs.size() - 1; i >= 0; i--) {
-                        dstContainer.removeSubLevel(stagedSubs.get(i), SubLevelRemovalReason.REMOVED);
-                    }
-                    engine.wal.abortAndDelete(txId);
-                    complete(MigrationResult.failure(MigrationStatus.ARCHIVE_NOT_FOUND,
-                            "Archive was already consumed: " + archive.archiveId()));
-                    return true;
-                }
                 engine.wal.markCommittedPendingFlush(txId);
             } catch (IOException ex) {
-                LOGGER.error("Failed staging unlink / committing WAL {} for archive {}", txId, archive.archiveId(), ex);
+                LOGGER.error("Failed committing WAL {} for archive {}", txId, archive.archiveId(), ex);
             }
 
             List<UUID> allIds = archive.subLevelUuids();
@@ -1474,6 +1511,7 @@ public final class StructureMigrationEngine implements SableStructureApi {
                 upsertDirectoryEntry(dir, dstLevel, staged, allIds);
             }
 
+            groupLookup.committed();
             complete(MigrationResult.success(archive.rootSubLevelUuid(), archive.archiveId(), stagedSubs.size(), 0));
             return true;
         }

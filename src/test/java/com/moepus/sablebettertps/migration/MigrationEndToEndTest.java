@@ -15,6 +15,7 @@ import com.moepus.sablebettertps.api.migration.spi.EdgeSink;
 import com.moepus.sablebettertps.api.migration.spi.MigrationQuery;
 import com.moepus.sablebettertps.api.migration.spi.PlotDelta;
 import com.moepus.sablebettertps.api.migration.spi.StructureConnectivityContributor;
+import com.moepus.sablebettertps.api.migration.spi.StructureGroupContributor;
 import com.moepus.sablebettertps.api.migration.spi.StructureMigrationContributor;
 import com.moepus.sablebettertps.config.SableBetterTpsConfig;
 import com.moepus.sablebettertps.migration.engine.ChunkSectionMigrator;
@@ -228,9 +229,29 @@ final class MigrationEndToEndTest {
                 SableStructureApi.registerConnectivityContributor(connContrib);
                 SableStructureApi.registerMigrationContributor(migContrib);
 
+                var group = new TestGroup(shipAId, shipBId, posOnA, posOnB);
+                SableStructureApi.registerGroupContributor(group);
+                var api = SableStructureApi.get();
+                var denied = api.pack(PackRequest.of(Level.OVERWORLD, shipAId), members -> null);
+                env.pumpTicks(2);
+                assertEquals(MigrationStatus.INVALID_REQUEST, denied.getNow(null).status());
+                assertSame(shipA, env.overworld.container.getSubLevel(shipAId));
+                var blocked = api.pack(PackRequest.of(Level.OVERWORLD, shipAId));
+                env.pumpTicks(2);
+                assertEquals(MigrationStatus.EXTERNAL_TETHER_BLOCKED, blocked.getNow(null).status());
+                assertEquals(posOnB, blocked.getNow(null).blockingPos());
+                assertTrue(api.archivedIds().isEmpty());
+                group.external = false;
+
                 // 1. Pack connected component
                 CompletableFuture<MigrationResult> packFuture = SableStructureApi.get().pack(
-                        new PackRequest(Level.OVERWORLD, shipAId, true, TetherPolicy.FAIL_ON_EXTERNAL, "PackedFleet"));
+                        new PackRequest(Level.OVERWORLD, shipAId, true, TetherPolicy.FAIL_ON_EXTERNAL, "PackedFleet"),
+                        members -> {
+                            assertEquals(List.of(shipA, shipB), members);
+                            var metadata = new CompoundTag();
+                            metadata.putUUID("claim", shipAId);
+                            return metadata;
+                        });
                 env.pumpTicks(4);
                 MigrationResult packRes = packFuture.getNow(null);
                 assertNotNull(packRes);
@@ -256,13 +277,33 @@ final class MigrationEndToEndTest {
                 env.nether.container.getOccupancy().set(env.nether.container.getIndex(0, 0));
 
                 // 2. Unpack into Nether (height [0, 256), forcing vertical centering from section -4)
-                CompletableFuture<MigrationResult> unpackFuture = SableStructureApi.get().unpack(
-                        new UnpackRequest(packRes.archiveId(), Level.NETHER, new Vector3d(50, 120, 50), null));
+                var archiveId = packRes.archiveId();
+                assertTrue(api.archivedIds().contains(archiveId));
+                assertEquals(shipAId, api.archiveMetadata(archiveId).orElseThrow().getUUID("claim"));
+                var request = UnpackRequest.of(archiveId, Level.NETHER, new Vector3d(50, 120, 50));
+                var unclaimed = api.unpack(request);
+                env.pumpTicks(2);
+                assertEquals(MigrationStatus.INVALID_REQUEST, unclaimed.getNow(null).status());
+
+                for (int attempt = 1; attempt <= 2; attempt++) {
+                    var failed = api.unpack(archiveId, metadata -> request);
+                    env.pumpTicks(2);
+                    assertEquals(MigrationStatus.STAGE_FAILED, failed.getNow(null).status());
+                    assertEquals(attempt, group.rollbacks);
+                    assertNull(env.nether.container.getSubLevel(shipAId));
+                    assertNull(env.nether.container.getSubLevel(shipBId));
+                    assertTrue(api.archivedIds().contains(archiveId));
+                }
+                CompletableFuture<MigrationResult> unpackFuture = api.unpack(archiveId,
+                        data -> shipAId.equals(data.getUUID("claim")) ? request : null);
                 env.pumpTicks(4);
                 MigrationResult unpackRes = unpackFuture.getNow(null);
                 assertNotNull(unpackRes);
                 assertEquals(MigrationStatus.SUCCESS, unpackRes.status(), "unpack failed: " + unpackRes.message());
                 assertEquals(2, unpackRes.affectedSubLevelCount());
+                assertTrue(group.restored);
+                assertEquals(1, group.notifications);
+                assertFalse(api.archivedIds().contains(archiveId));
 
                 ServerSubLevel newA = (ServerSubLevel) env.nether.container.getSubLevel(shipAId);
                 ServerSubLevel newB = (ServerSubLevel) env.nether.container.getSubLevel(shipBId);
@@ -332,6 +373,71 @@ final class MigrationEndToEndTest {
     }
 
     // -------------------------------------------------------------------------
+    private static final class TestGroup implements StructureGroupContributor {
+        final UUID root;
+        final UUID child;
+        final BlockPos owner;
+        final BlockPos endpoint;
+        boolean external = true;
+        boolean restored;
+        int notifications;
+        int rollbacks;
+
+        TestGroup(UUID root, UUID child, BlockPos owner, BlockPos endpoint) {
+            this.root = root;
+            this.child = child;
+            this.owner = owner;
+            this.endpoint = endpoint;
+        }
+
+        @Override public String modId() { return "test_group_" + root; }
+
+        @Override public BlockPos capture(Source source, CompoundTag data) {
+            if (!root.equals(source.members().getFirst().getUniqueId())) return null;
+            assertTrue(source.contains(owner));
+            assertTrue(source.contains(endpoint));
+            assertFalse(source.contains(BlockPos.ZERO));
+            assertTrue(source.blockEntities().anyMatch(tag -> owner.equals(BlockEntity.getPosFromTag(tag))));
+            if (external) return endpoint;
+            data.putLong("sink", endpoint.asLong());
+            return null;
+        }
+
+        @Override public Placement begin(Target target, CompoundTag data) {
+            if (data.isEmpty()) return members -> {};
+            return new Placement() {
+                boolean remapped;
+
+                @Override public void remapBlockEntity(UUID id, CompoundTag original, CompoundTag translated) {
+                    if (!root.equals(id)) return;
+                    assertEquals(owner, BlockEntity.getPosFromTag(original));
+                    assertEquals(target.translate(owner), BlockEntity.getPosFromTag(translated));
+                    if (rollbacks == 0) throw new IllegalStateException("BE failed before first plot completed");
+                    remapped = true;
+                }
+
+                @Override public void afterStaging(List<ServerSubLevel> members) {
+                    assertTrue(remapped);
+                    assertTrue(target.unpacking());
+                    assertEquals(child, members.get(1).getUniqueId());
+                    assertEquals(target.delta(child).translate(endpoint), target.translate(BlockPos.of(data.getLong("sink"))));
+                    assertNull(target.translate(BlockPos.ZERO));
+                    assertTrue(SableStructureApi.get().isMigrating(child));
+                    if (rollbacks == 1) throw new IllegalStateException("Graph restoration aborted");
+                    restored = true;
+                }
+
+                @Override public void rollback() {
+                    rollbacks++;
+                }
+
+                @Override public void afterCommit() {
+                    notifications++;
+                }
+            };
+        }
+    }
+
     // (b) Same-dim fast path, cross-dim group tp, unloaded .sable delete, shutdown lifecycle
     // -------------------------------------------------------------------------
 

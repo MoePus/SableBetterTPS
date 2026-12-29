@@ -1,14 +1,21 @@
 package com.moepus.sablebettertps.api.migration;
 
 import com.moepus.sablebettertps.api.migration.spi.StructureConnectivityContributor;
+import com.moepus.sablebettertps.api.migration.spi.StructureGroupContributor;
 import com.moepus.sablebettertps.api.migration.spi.StructureMigrationContributor;
+import dev.ryanhcode.sable.sublevel.ServerSubLevel;
+import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.Level;
 import org.jetbrains.annotations.ApiStatus;
@@ -40,12 +47,40 @@ public interface SableStructureApi {
      * <p>Rejected during preflight with {@link MigrationStatus#PACK_FORBIDDEN_BLOCK} if any
      * sub-level in the component contains a block in {@link SableStructureTags#CANNOT_PACK}.
      */
-    CompletableFuture<MigrationResult> pack(PackRequest request);
+    default CompletableFuture<MigrationResult> pack(PackRequest request) {
+        return pack(request, members -> new CompoundTag());
+    }
 
     /**
-     * Consumes a vaulted archive and materializes its sub-levels at a target world pose.
+     * Authorize the complete component immediately before capture. Return null to deny, or
+     * small, server-only metadata persisted atomically with the archive (e.g. a claim token).
      */
-    CompletableFuture<MigrationResult> unpack(UnpackRequest request);
+    CompletableFuture<MigrationResult> pack(PackRequest request,
+            Function<List<ServerSubLevel>, @Nullable CompoundTag> authorize);
+
+    /**
+     * Consumes an unsealed archive. If the packer stored metadata, use the authorizing
+     * overload instead so the caller can validate its claim at the commit barrier.
+     */
+    default CompletableFuture<MigrationResult> unpack(UnpackRequest request) {
+        return unpack(request.archiveId(), metadata -> metadata.isEmpty() ? request : null);
+    }
+
+    /**
+     * Resolve the destination from a copy of trusted metadata. Called again after each
+     * hydration wait; return null to cancel if the caller no longer holds the claim.
+     */
+    CompletableFuture<MigrationResult> unpack(UUID archiveId,
+            Function<CompoundTag, @Nullable UnpackRequest> authorize);
+
+    /** Snapshot of active vault IDs for server administration; does not open archives. */
+    Set<UUID> archivedIds();
+
+    /** Reads and verifies the archive. For explicit recovery, not listing or tick loops. */
+    Optional<CompoundTag> archiveMetadata(UUID archiveId) throws IOException;
+
+    /** Server thread only: true while the current transaction owns this member. */
+    boolean isMigrating(UUID subLevelId);
 
     /**
      * Permanently deletes a live or unloaded sub-level in {@code dimension}.
@@ -106,6 +141,22 @@ public interface SableStructureApi {
         }
     }
 
+    /** Register once during mod initialization. Each payload has a unique owner. */
+    static void registerGroupContributor(StructureGroupContributor contributor) {
+        String id = Objects.requireNonNull(contributor.modId());
+        synchronized (Holder.GROUPS) {
+            if (Holder.GROUPS.stream().anyMatch(existing -> id.equals(existing.modId()))) {
+                throw new IllegalArgumentException("Duplicate group contributor: " + id);
+            }
+            Holder.GROUPS.add(contributor);
+        }
+    }
+
+    @ApiStatus.Internal
+    static List<StructureGroupContributor> groupContributors() {
+        return Collections.unmodifiableList(Holder.GROUPS);
+    }
+
     /**
      * Registers the global API delegate.
      */
@@ -140,6 +191,7 @@ public interface SableStructureApi {
     }
 
     final class Holder {
+        private static final CopyOnWriteArrayList<StructureGroupContributor> GROUPS = new CopyOnWriteArrayList<>();
         private static final AtomicReference<SableStructureApi> INSTANCE = new AtomicReference<>();
         private static final CopyOnWriteArrayList<StructureConnectivityContributor> CONNECTIVITY =
                 new CopyOnWriteArrayList<>();
