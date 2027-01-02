@@ -1,3 +1,9 @@
+// Formal-Spec: formal/tla/CheckpointGate.tla sha256:38e5f46631923f53e10827cc4f2d43dd4df5ede70b85facf620c8675e0f026f5
+// Formal-Spec: formal/tla/CheckpointRecovery.cfg sha256:68a5b0fe0db0afc24876db1b432489f05095d4fd6d57dd60ccc795b58119961b
+// Formal-Spec: formal/tla/CheckpointRecovery.tla sha256:c69f69d7b5c271da0e5371cdce157de58e9f129dfcb0c58cfe9ecf782575488e
+// Formal-Spec: formal/tla/UnpackCheckpoint.cfg sha256:5321a80fdadc24a30f3fed21b6d5ae6c52fd6f52e1546ff8669930ee9ad1ad96
+// Formal-Spec: formal/tla/UnpackCheckpoint.tla sha256:e7f555f4711be10a405aecd4db605819c35080514d91863d054ab733a38946e2
+// Formal-Spec: formal/SableBetterTpsVerify/UnpackCheckpoint.lean sha256:07f20d614409c8674ea5173303ac43a0a639d51648fc096f844f123959525066
 package com.moepus.sablebettertps.migration.vault;
 
 import com.moepus.sablebettertps.migration.vault.StructureArchiveCodec.StructureArchive;
@@ -22,13 +28,12 @@ import java.util.UUID;
  *   <li>{@link #stageUnlink(UUID)} immediately removes the archive ID from the in-memory active
  *       index (preventing duplicate token redemption with zero window) and atomically renames
  *       {@code <archiveId>.dat} to {@code <archiveId>.dat.unlinking}.</li>
- *   <li>After the target dimension completes a checkpoint save, {@link #finalizeUnlinked(UUID)}
+ *   <li>After the target group commits, {@link #finalizeUnlinked(UUID)}
  *       physically deletes {@code <archiveId>.dat.unlinking}, leaving zero tombstones behind.</li>
  * </ol>
  *
- * <p>If a crash occurs between staging and checkpoint flush, startup recovery can either
- * {@link #rollbackUnlink(UUID)} back to {@code .dat} (if the target dimension was not persisted)
- * or {@link #finalizeUnlinked(UUID)} (if the target dimension was already persisted).
+ * <p>In-flight recovery follows the durable WAL decision, not the later
+ * presence of a ship which may already have been deliberately dismantled.
  */
 public final class StructureVaultStore {
     public static final String ARCHIVE_SUFFIX = ".dat";
@@ -90,6 +95,12 @@ public final class StructureVaultStore {
     public synchronized boolean contains(UUID archiveId) {
         Objects.requireNonNull(archiveId, "archiveId");
         return activeArchives.contains(archiveId);
+    }
+
+    /** Missing is terminal for claim holders. An orphan or an unreadable path is not proof of absence. */
+    public synchronized boolean unlinkPending(UUID archiveId) {
+        return unlinkingArchives.contains(archiveId)
+                || !activeArchives.contains(archiveId) && !Files.notExists(unlinkingPath(archiveId));
     }
 
     public synchronized Set<UUID> listActiveArchives() {
@@ -198,12 +209,8 @@ public final class StructureVaultStore {
     public synchronized boolean finalizeUnlinked(UUID archiveId) throws IOException {
         Objects.requireNonNull(archiveId, "archiveId");
         Path unlinking = unlinkingPath(archiveId);
-        boolean tracked = unlinkingArchives.remove(archiveId);
-        boolean existed = Files.exists(unlinking);
-        if (existed) {
-            VaultFileOps.deleteDurable(unlinking);
-        }
-        return tracked || existed;
+        boolean existed = VaultFileOps.deleteDurable(unlinking);
+        return unlinkingArchives.remove(archiveId) || existed;
     }
 
     /**
@@ -230,13 +237,8 @@ public final class StructureVaultStore {
      */
     public synchronized boolean deleteActive(UUID archiveId) throws IOException {
         Objects.requireNonNull(archiveId, "archiveId");
-        boolean removed = activeArchives.remove(archiveId);
-        Path active = archivePath(archiveId);
-        boolean existed = Files.exists(active);
-        if (existed) {
-            VaultFileOps.deleteDurable(active);
-        }
-        return removed || existed;
+        boolean existed = VaultFileOps.deleteDurable(archivePath(archiveId));
+        return activeArchives.remove(archiveId) || existed;
     }
 
     private static UUID parseUuidPrefix(String fileName, String suffix) {

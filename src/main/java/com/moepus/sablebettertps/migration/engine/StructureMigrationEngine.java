@@ -1,3 +1,10 @@
+// Formal-Spec: formal/tla/CheckpointSave.tla sha256:8a9f26c88575b494a4f223b3c0eb840cfe791c9235a4598e6782ffa901fae41d
+// Formal-Spec: formal/tla/CheckpointGate.tla sha256:38e5f46631923f53e10827cc4f2d43dd4df5ede70b85facf620c8675e0f026f5
+// Formal-Spec: formal/tla/CheckpointRecovery.cfg sha256:68a5b0fe0db0afc24876db1b432489f05095d4fd6d57dd60ccc795b58119961b
+// Formal-Spec: formal/tla/CheckpointRecovery.tla sha256:c69f69d7b5c271da0e5371cdce157de58e9f129dfcb0c58cfe9ecf782575488e
+// Formal-Spec: formal/tla/UnpackCheckpoint.cfg sha256:5321a80fdadc24a30f3fed21b6d5ae6c52fd6f52e1546ff8669930ee9ad1ad96
+// Formal-Spec: formal/tla/UnpackCheckpoint.tla sha256:e7f555f4711be10a405aecd4db605819c35080514d91863d054ab733a38946e2
+// Formal-Spec: formal/SableBetterTpsVerify/UnpackCheckpoint.lean sha256:07f20d614409c8674ea5173303ac43a0a639d51648fc096f844f123959525066
 package com.moepus.sablebettertps.migration.engine;
 
 import com.moepus.sablebettertps.api.migration.MigrationResult;
@@ -19,6 +26,7 @@ import com.moepus.sablebettertps.migration.vault.StructureArchiveCodec.Structure
 import com.moepus.sablebettertps.migration.vault.StructureDirectorySavedData;
 import com.moepus.sablebettertps.migration.vault.StructureDirectorySavedData.DirectoryEntry;
 import com.moepus.sablebettertps.migration.vault.StructureVaultStore;
+import com.moepus.sablebettertps.storage.HoldingGroupAccess;
 import com.mojang.logging.LogUtils;
 import dev.ryanhcode.sable.SableConfig;
 import dev.ryanhcode.sable.api.physics.PhysicsPipeline;
@@ -87,6 +95,8 @@ import org.slf4j.Logger;
  */
 public final class StructureMigrationEngine implements SableStructureApi {
     private static final Logger LOGGER = LogUtils.getLogger();
+    private static final int RECOVERY_RETRY_TICKS = 20;
+    private static final int MAX_RECOVERY_RETRY_TICKS = 1200;
     private static final int MAX_HYDRATION_TICKS = 40;
     private static final int STABILIZATION_HOLD_TICKS = 3;
     private static final double MAX_HOLD_LINEAR_SPEED = 40.0;
@@ -112,6 +122,10 @@ public final class StructureMigrationEngine implements SableStructureApi {
 
     private @Nullable PendingTask currentTask;
     private volatile boolean stopping;
+    private int retryTicks;
+    private int retryInterval = RECOVERY_RETRY_TICKS;
+    private boolean recovering;
+    private boolean ticking;
 
     private StructureMigrationEngine(MinecraftServer server, StructureVaultStore vaultStore, InFlightTransferWal wal) {
         this.server = server;
@@ -304,8 +318,24 @@ public final class StructureMigrationEngine implements SableStructureApi {
     // -------------------------------------------------------------------------
 
     private void tickPost() {
-        if (stopping || SubLevelPhysicsSystem.IN_PHYSICS_STEP || SubLevelPhysicsSystem.currentlySteppingSystem != null) {
-            return;
+        if (stopping || ticking || recovering || SubLevelPhysicsSystem.IN_PHYSICS_STEP
+                || SubLevelPhysicsSystem.currentlySteppingSystem != null) return;
+        ticking = true;
+        try {
+            advanceMigrations();
+        } finally {
+            ticking = false;
+        }
+    }
+
+    private void advanceMigrations() {
+        if (wal.activeCount() == 0) {
+            retryTicks = 0;
+            retryInterval = RECOVERY_RETRY_TICKS;
+        } else if (++retryTicks >= retryInterval) {
+            retryTicks = 0;
+            retryRecovery(null);
+            retryInterval = Math.min(MAX_RECOVERY_RETRY_TICKS, retryInterval * 2);
         }
         drainPendingDirectoryRefreshes();
         tickStabilizationHolds();
@@ -319,6 +349,9 @@ public final class StructureMigrationEngine implements SableStructureApi {
             return;
         }
 
+        // Retry before looking up any live component: compensation can remove provisional instances.
+        if (wal.intersects(currentTask.lockedSubLevels, currentTask.lockedArchives))
+            retryRecovery(currentTask::conflicts);
         boolean done = false;
         try {
             done = currentTask.step(this);
@@ -528,17 +561,111 @@ public final class StructureMigrationEngine implements SableStructureApi {
                 }
             }
         }
-        String dimId = level.dimension().location().toString();
+        if (currentTask == null && wal.activeCount() != 0) retryRecovery(null);
+    }
+
+    private void retryRecovery(@Nullable Predicate<WalRecord> requested) {
+        if (recovering) return;
+        recovering = true;
         try {
-            List<WalRecord> completed = wal.onDimensionSaved(dimId);
-            for (WalRecord rec : completed) {
-                if (rec.operation() == Operation.UNPACK && rec.archiveId() != null) {
-                    vaultStore.finalizeUnlinked(rec.archiveId());
-                }
-            }
-        } catch (IOException ex) {
-            LOGGER.error("Failed finalizing WAL/vault checkpoint on save of {}", dimId, ex);
+            MigrationRecoveryOps.retryPending(server, vaultStore, wal, requested);
+        } finally {
+            recovering = false;
         }
+    }
+
+    /** Never let a ticket, entity or contributor callback skip the actual detach. */
+    private static boolean detachSource(ServerSubLevelContainer container, ServerSubLevel source) {
+        var id = source.getUniqueId();
+        try {
+            if (container.getSubLevel(id) == source) {
+                container.removeSubLevel(source, SubLevelRemovalReason.REMOVED);
+                if (container.getSubLevel(id) == null && container.getHoldingChunkMap().getHoldingSubLevel(id) == null)
+                    return true;
+            }
+        } catch (RuntimeException ex) {
+            LOGGER.warn("Retrying source retirement for {}", id, ex);
+        }
+
+        // Removal may have thrown after deregistration but before writing the deletion marker.
+        // Retry storage compensation, not the external callbacks, and never detach a replacement.
+        var remaining = container.getSubLevel(id);
+        if (remaining != null && remaining != source) return false;
+        try {
+            var access = (HoldingGroupAccess) container.getHoldingChunkMap();
+            access.sablebettertps$engine().purgeForRecovery(id);
+            return true;
+        } catch (IOException | RuntimeException ex) {
+            LOGGER.error("Source {} still requires recovery", id, ex);
+            return false;
+        }
+    }
+
+    private MigrationResult finishMove(UUID txId, UUID root, @Nullable UUID archive, boolean removedAll,
+                                       int affected, int movedEntities) {
+        if (!removedAll) {
+            // The durable target cannot be rolled back. Keep the WAL gate and provide the
+            // archive ID for administrative recovery without reporting a successful transfer.
+            LOGGER.error("Committed migration {} of {} requires source cleanup; archive={}", txId, root, archive);
+            return new MigrationResult(MigrationStatus.INTERNAL_ERROR,
+                    "Destination committed; source cleanup pending for transaction " + txId,
+                    root, archive, 0, 0, null);
+        }
+        finishCommit(txId);
+        return MigrationResult.success(root, archive, affected, movedEntities);
+    }
+
+    private void finishCommit(UUID txId) {
+        try {
+            wal.finishCommit(txId, vaultStore);
+        } catch (IOException | RuntimeException ex) {
+            LOGGER.error("Migration {} committed; retrying cleanup on the server tick", txId, ex);
+        }
+    }
+
+    /** Roll back the resident entities and every target member before reactivating a backup.
+     * If any detach fails, the STAGING decision must survive for a later compensation pass. */
+    private void rollbackTarget(UUID txId, ServerSubLevelContainer dst, GroupStaging group,
+                                List<Entity> residents, @Nullable UUID unlinkedArchive, Throwable failure) {
+        LOGGER.error("Rolling back migration {}", txId, failure);
+        group.rollback();
+        for (var entity : residents) {
+            if (!entity.isRemoved()) entity.discard();
+        }
+        boolean removedAll = true;
+        for (var sub : group.staged().reversed()) {
+            try {
+                dst.removeSubLevel(sub, SubLevelRemovalReason.REMOVED);
+                if (dst.getSubLevel(sub.getUniqueId()) != null) removedAll = false;
+            } catch (Throwable ex) {
+                removedAll = false;
+                LOGGER.error("Cannot remove provisional member {}", sub.getUniqueId(), ex);
+            }
+        }
+        if (!removedAll) return;
+        try {
+            if (unlinkedArchive != null && !vaultStore.rollbackUnlink(unlinkedArchive)) {
+                throw new IOException("Missing backup " + unlinkedArchive);
+            }
+            wal.completeRecovery(txId);
+        } catch (IOException ex) {
+            LOGGER.error("Retaining incomplete rollback {}", txId, ex);
+        }
+    }
+
+    private static boolean prepareRestore(ServerSubLevelContainer container, List<UUID> ids) {
+        return container.getHoldingChunkMap() instanceof HoldingGroupAccess access
+                && access.sablebettertps$engine().prepareRestore(Set.copyOf(ids));
+    }
+
+    private void sealTarget(UUID txId, ServerSubLevelContainer dst, List<ServerSubLevel> staged, List<UUID> expected)
+            throws IOException {
+        if (!staged.stream().map(SubLevel::getUniqueId).toList().equals(expected)) {
+            throw new IOException("Incomplete staged group");
+        }
+        var access = (HoldingGroupAccess) dst.getHoldingChunkMap();
+        access.sablebettertps$engine().checkpointRestored(staged);
+        wal.markTargetDurable(txId);
     }
 
     // -------------------------------------------------------------------------
@@ -683,6 +810,17 @@ public final class StructureMigrationEngine implements SableStructureApi {
             future.complete(result);
         }
 
+        boolean conflicts(WalRecord record) {
+            return record.conflicts(lockedSubLevels, lockedArchives);
+        }
+
+        boolean blockedByRecovery(StructureMigrationEngine engine) {
+            if (!engine.wal.intersects(lockedSubLevels, lockedArchives)) return false;
+            complete(MigrationResult.failure(MigrationStatus.PREFLIGHT_FAILED,
+                    "Storage recovery is incomplete; retry after the disk error is resolved"));
+            return true;
+        }
+
         void addDestinationTicket(ServerLevel level, ChunkPos center) {
             for (TicketHold hold : tickets) {
                 if (hold.level == level && hold.chunkPos.equals(center)) {
@@ -825,6 +963,7 @@ public final class StructureMigrationEngine implements SableStructureApi {
                     .mul(new Quaterniond(rootOldPose.orientation()).invert())
                     .normalize();
 
+            if (blockedByRecovery(engine)) return true;
             if (srcLevel == dstLevel) {
                 return executeSameDimensionFastPath(engine, srcLevel, srcContainer, component, resolution,
                         rootOldPose, deltaRot);
@@ -965,13 +1104,19 @@ public final class StructureMigrationEngine implements SableStructureApi {
             }
 
             CompoundTag rootData = snapshots.getFirst().modData();
-            MigrationResult blocked = GroupStaging.capture(srcLevel, component, rootData,
+            MigrationResult blocked = GroupStaging.capture(srcLevel, component, rootData, request.tetherPolicy(),
                     () -> snapshots.stream().flatMap(sub -> sub.chunks().stream()).flatMap(chunk -> chunk.blockEntities().stream()));
             if (blocked != null) {
                 complete(blocked);
                 return true;
             }
-            var groupLookup = new GroupStaging(dstLevel, false, componentIds, srcRelXs, srcRelZs, deltas);
+            if (!(srcContainer.getHoldingChunkMap() instanceof HoldingGroupAccess)
+                    || !prepareRestore(dstContainer, componentIds)) {
+                complete(MigrationResult.failure(MigrationStatus.PREFLIGHT_FAILED, "Checked storage unavailable or target deletion still pending"));
+                return true;
+            }
+            var groupLookup = new GroupStaging(dstLevel, false, componentIds, srcRelXs, srcRelZs, deltas,
+                    new SimulatedRopes.Transform(rootOldPose.position(), request.targetPosition(), deltaRot));
             Map<UUID, SubLevelSchematicSerializationContext.SchematicMapping> groupMappings =
                     buildGroupSchematicMappings(componentIds, deltas, oldPoseList, rootOldPose, request.targetPosition(), deltaRot);
 
@@ -1014,26 +1159,9 @@ public final class StructureMigrationEngine implements SableStructureApi {
                             dstLevel, snapshots.get(i).plotResidents(), deltas.get(i), groupLookup));
                 }
                 groupLookup.finish();
+                engine.sealTarget(txId, dstContainer, stagedSubs, componentIds);
             } catch (Throwable ex) {
-                groupLookup.rollback();
-                LOGGER.error("Target staging failed for teleport {}, rolling back", request.subLevelId(), ex);
-                for (Entity spawned : spawnedResidents) {
-                    if (!spawned.isRemoved()) {
-                        spawned.discard();
-                    }
-                }
-                for (int i = stagedSubs.size() - 1; i >= 0; i--) {
-                    try {
-                        dstContainer.removeSubLevel(stagedSubs.get(i), SubLevelRemovalReason.REMOVED);
-                    } catch (Throwable cleanupEx) {
-                        LOGGER.error("Rollback cleanup failed for staged sub-level {}", stagedSubs.get(i).getUniqueId(), cleanupEx);
-                    }
-                }
-                try {
-                    engine.wal.abortAndDelete(txId);
-                } catch (IOException walEx) {
-                    LOGGER.error("Failed aborting WAL {}", txId, walEx);
-                }
+                engine.rollbackTarget(txId, dstContainer, groupLookup, spawnedResidents, null, ex);
                 // The destination observer used the same UUIDs while staging. Reinstate the
                 // still-live source entries after removing all provisional destination plots.
                 var directory = StructureDirectorySavedData.getOrCreate(engine.server);
@@ -1042,13 +1170,7 @@ public final class StructureMigrationEngine implements SableStructureApi {
                 return true;
             }
 
-            // Commit boundary (non-rollback)
-            try {
-                engine.wal.markCommittedPendingFlush(txId);
-            } catch (IOException ex) {
-                LOGGER.error("Failed marking WAL {} as COMMITTED_PENDING_FLUSH", txId, ex);
-            }
-
+            // Only a sealed target permits destructive source changes.
             for (ConnectivityResolver.SeverableTether tether : resolution.tethersToSever()) {
                 try {
                     tether.sever(srcLevel);
@@ -1057,18 +1179,23 @@ public final class StructureMigrationEngine implements SableStructureApi {
                 }
             }
 
+            boolean removedAll = true;
             for (int i = 0; i < count; i++) {
                 ServerSubLevel srcSub = component.get(i);
                 ServerSubLevel dstSub = stagedSubs.get(i);
+                List<SubLevelLoadingTicket<?>> migratedTickets = List.of();
                 try {
-                    List<SubLevelLoadingTicket<?>> migratedTickets =
-                            SubLevelTicketOps.extractAndClearForceLoadTickets(srcLevel, srcContainer, srcSub);
+                    migratedTickets = SubLevelTicketOps.extractAndClearForceLoadTickets(srcLevel, srcContainer, srcSub);
                     EntityMigrationPipeline.purgeSourcePlotResidents(srcLevel, snapshots.get(i).plotResidents());
                     ChunkSectionMigrator.notifyContributorsBeforeSourceRemove(srcLevel, srcSub, engine.sharedQuery);
-                    srcContainer.removeSubLevel(srcSub, SubLevelRemovalReason.REMOVED);
+                } catch (Throwable ex) {
+                    LOGGER.error("Source cleanup callback failed for {}", srcSub.getUniqueId(), ex);
+                }
+                removedAll &= detachSource(srcContainer, srcSub);
+                try {
                     SubLevelTicketOps.applyForceLoadTickets(dstLevel, dstContainer, dstSub, migratedTickets);
                 } catch (Throwable ex) {
-                    LOGGER.error("Error purging source sub-level {} during commit", srcSub.getUniqueId(), ex);
+                    LOGGER.error("Failed to transfer tickets to {}", dstSub.getUniqueId(), ex);
                 }
             }
 
@@ -1086,7 +1213,7 @@ public final class StructureMigrationEngine implements SableStructureApi {
             }
 
             groupLookup.committed();
-            complete(MigrationResult.success(request.subLevelId(), null, stagedSubs.size(), movedEntities));
+            complete(engine.finishMove(txId, request.subLevelId(), null, removedAll, stagedSubs.size(), movedEntities));
             return true;
         }
     }
@@ -1186,6 +1313,11 @@ public final class StructureMigrationEngine implements SableStructureApi {
                 return true;
             }
 
+            if (blockedByRecovery(engine)) return true;
+            if (!(srcContainer.getHoldingChunkMap() instanceof HoldingGroupAccess)) {
+                complete(MigrationResult.failure(MigrationStatus.PREFLIGHT_FAILED, "Packing requires checked storage"));
+                return true;
+            }
             CompoundTag metadata = authorize.apply(List.copyOf(component));
             if (metadata == null) {
                 complete(MigrationResult.failure(MigrationStatus.INVALID_REQUEST, "Pack authorization expired"));
@@ -1206,7 +1338,7 @@ public final class StructureMigrationEngine implements SableStructureApi {
             }
 
             CompoundTag rootData = archivedSubs.getFirst().modData();
-            MigrationResult blocked = GroupStaging.capture(srcLevel, component, rootData,
+            MigrationResult blocked = GroupStaging.capture(srcLevel, component, rootData, request.tetherPolicy(),
                     () -> archivedSubs.stream().flatMap(sub -> sub.chunks().stream()).flatMap(chunk -> chunk.blockEntities().stream()));
             if (blocked != null) {
                 complete(blocked);
@@ -1239,10 +1371,11 @@ public final class StructureMigrationEngine implements SableStructureApi {
                         componentIds
                 );
                 engine.vaultStore.store(archive);
+                engine.wal.markCommittedPendingFlush(txId);
             } catch (IOException ex) {
                 try {
                     engine.vaultStore.deleteActive(archiveId);
-                    engine.wal.abortAndDelete(txId);
+                    engine.wal.completeRecovery(txId);
                 } catch (IOException cleanupEx) {
                     LOGGER.error("Failed rolling back pack archive {}", archiveId, cleanupEx);
                 }
@@ -1252,12 +1385,6 @@ public final class StructureMigrationEngine implements SableStructureApi {
             }
 
             // Commit boundary (non-rollback): eject passengers, kick living entities, purge archived residents, remove sub-levels
-            try {
-                engine.wal.markCommittedPendingFlush(txId);
-            } catch (IOException ex) {
-                LOGGER.error("Failed marking PACK WAL {} committed", txId, ex);
-            }
-
             for (ConnectivityResolver.SeverableTether tether : resolution.tethersToSever()) {
                 try {
                     tether.sever(srcLevel);
@@ -1267,6 +1394,7 @@ public final class StructureMigrationEngine implements SableStructureApi {
             }
 
             StructureDirectorySavedData dir = StructureDirectorySavedData.getOrCreate(engine.server);
+            boolean removedAll = true;
             for (int i = 0; i < component.size(); i++) {
                 ServerSubLevel sub = component.get(i);
                 try {
@@ -1274,14 +1402,14 @@ public final class StructureMigrationEngine implements SableStructureApi {
                     EntityMigrationPipeline.finalizeSourcePackEntities(
                             srcLevel, sub, capturedEntries.get(i).plotResidents());
                     ChunkSectionMigrator.notifyContributorsBeforeSourceRemove(srcLevel, sub, engine.sharedQuery);
-                    srcContainer.removeSubLevel(sub, SubLevelRemovalReason.REMOVED);
-                    dir.remove(sub.getUniqueId());
                 } catch (Throwable ex) {
-                    LOGGER.error("Error removing packed source sub-level {}", sub.getUniqueId(), ex);
+                    LOGGER.error("Pack cleanup callback failed for {}", sub.getUniqueId(), ex);
                 }
+                if (detachSource(srcContainer, sub)) dir.remove(sub.getUniqueId());
+                else removedAll = false;
             }
 
-            complete(MigrationResult.success(request.subLevelId(), archiveId, component.size(), 0));
+            complete(engine.finishMove(txId, request.subLevelId(), archiveId, removedAll, component.size(), 0));
             return true;
         }
     }
@@ -1303,7 +1431,14 @@ public final class StructureMigrationEngine implements SableStructureApi {
 
         @Override
         boolean step(StructureMigrationEngine engine) {
-            // Preflight
+            // Before opening the file we know only the archive ID, not the member IDs.
+            // ARCHIVE_NOT_FOUND authorizes callers to permanently clear the player's claim.
+            if (blockedByRecovery(engine)) return true;
+            if (engine.vaultStore.unlinkPending(archiveId)) {
+                complete(MigrationResult.failure(MigrationStatus.PREFLIGHT_FAILED,
+                        "Archive recovery pending: " + archiveId));
+                return true;
+            }
             if (loadedArchive == null) {
                 try {
                     Optional<StructureArchive> opt = engine.vaultStore.tryLoad(archiveId);
@@ -1346,6 +1481,11 @@ public final class StructureMigrationEngine implements SableStructureApi {
                 return true;
             }
 
+            if (blockedByRecovery(engine)) return true;
+            if (!engine.vaultStore.contains(archiveId)) {
+                complete(MigrationResult.failure(MigrationStatus.ARCHIVE_NOT_FOUND, "Archive is no longer active"));
+                return true;
+            }
             StructureDirectorySavedData dir = StructureDirectorySavedData.getOrCreate(engine.server);
             for (UUID id : archive.subLevelUuids()) {
                 if (dir.isLive(id) || dstContainer.getSubLevel(id) != null) {
@@ -1410,6 +1550,10 @@ public final class StructureMigrationEngine implements SableStructureApi {
                 deltas.add(calc.deltaOrNull());
             }
 
+            if (!prepareRestore(dstContainer, archive.subLevelUuids())) {
+                complete(MigrationResult.failure(MigrationStatus.PREFLIGHT_FAILED, "Checked storage unavailable or target deletion still pending"));
+                return true;
+            }
             // WAL staging
             UUID txId = UUID.randomUUID();
             try {
@@ -1436,7 +1580,8 @@ public final class StructureMigrationEngine implements SableStructureApi {
                     .mul(new Quaterniond(rootOldPose.orientation()).invert())
                     .normalize();
 
-            var groupLookup = new GroupStaging(dstLevel, true, archive.subLevelUuids(), srcRelXs, srcRelZs, deltas);
+            var groupLookup = new GroupStaging(dstLevel, true, archive.subLevelUuids(), srcRelXs, srcRelZs, deltas,
+                    new SimulatedRopes.Transform(rootOldPose.position(), request.targetPosition(), deltaRot));
             Map<UUID, SubLevelSchematicSerializationContext.SchematicMapping> groupMappings =
                     buildGroupSchematicMappings(archive.subLevelUuids(), deltas, oldPoseList,
                             rootOldPose, request.targetPosition(), deltaRot);
@@ -1444,6 +1589,7 @@ public final class StructureMigrationEngine implements SableStructureApi {
             var stagedSubs = groupLookup.staged();
             var spawnedResidents = new ArrayList<Entity>();
 
+            boolean unlinked = false;
             try {
                 groupLookup.begin(archivedSubs.getFirst().modData());
                 for (int i = 0; i < count; i++) {
@@ -1470,39 +1616,16 @@ public final class StructureMigrationEngine implements SableStructureApi {
                             dstLevel, residents, deltas.get(i), groupLookup));
                 }
                 groupLookup.finish();
-                if (!engine.vaultStore.stageUnlink(archiveId)) {
+                unlinked = engine.vaultStore.stageUnlink(archiveId);
+                if (!unlinked) {
                     throw new IOException("Archive was already consumed: " + archiveId);
                 }
+                engine.sealTarget(txId, dstContainer, stagedSubs, archive.subLevelUuids());
             } catch (Throwable ex) {
-                groupLookup.rollback();
-                LOGGER.error("Target staging failed for unpack {}, rolling back", archive.archiveId(), ex);
-                for (Entity spawned : spawnedResidents) {
-                    if (!spawned.isRemoved()) {
-                        spawned.discard();
-                    }
-                }
-                for (int i = stagedSubs.size() - 1; i >= 0; i--) {
-                    try {
-                        dstContainer.removeSubLevel(stagedSubs.get(i), SubLevelRemovalReason.REMOVED);
-                    } catch (Throwable cleanupEx) {
-                        LOGGER.error("Rollback cleanup failed for unpacked sub-level {}", stagedSubs.get(i).getUniqueId(), cleanupEx);
-                    }
-                }
-                try {
-                    engine.wal.abortAndDelete(txId);
-                } catch (IOException walEx) {
-                    LOGGER.error("Failed aborting WAL {}", txId, walEx);
-                }
+                engine.rollbackTarget(txId, dstContainer, groupLookup, spawnedResidents, unlinked ? archiveId : null, ex);
                 complete(MigrationResult.failure(MigrationStatus.STAGE_FAILED, ex.getMessage(),
                         archive.rootSubLevelUuid(), null));
                 return true;
-            }
-
-            // The vault entry is now durably inaccessible.
-            try {
-                engine.wal.markCommittedPendingFlush(txId);
-            } catch (IOException ex) {
-                LOGGER.error("Failed committing WAL {} for archive {}", txId, archive.archiveId(), ex);
             }
 
             List<UUID> allIds = archive.subLevelUuids();
@@ -1512,6 +1635,7 @@ public final class StructureMigrationEngine implements SableStructureApi {
             }
 
             groupLookup.committed();
+            engine.finishCommit(txId);
             complete(MigrationResult.success(archive.rootSubLevelUuid(), archive.archiveId(), stagedSubs.size(), 0));
             return true;
         }
@@ -1544,6 +1668,7 @@ public final class StructureMigrationEngine implements SableStructureApi {
                 return true;
             }
 
+            if (blockedByRecovery(engine)) return true;
             SubLevel raw = container.getSubLevel(subLevelId);
             if (raw == null) {
                 MigrationRecoveryOps.tryLoadUnloadedSubLevel(engine.server, level, container, subLevelId);

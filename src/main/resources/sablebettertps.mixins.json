@@ -29,7 +29,8 @@
     "migration.ClientSableInterpolationStateMixin",
     "migration.MinecraftDimensionChangeMixin",
     "migration.SableUDPChannelHandlerClientMixin",
-    "migration.RapierConstraintTrackingMixin"
+    "migration.RapierConstraintTrackingMixin",
+    "migration.RopePhysicsObjectMixin"
   ],
   "injectors": {
     "defaultRequire": 1

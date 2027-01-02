@@ -29,6 +29,15 @@ final class SourcePins {
     private static final List<String> asyncSources = java.util.stream.Stream.concat(
             storageSources.stream(),
             java.util.stream.Stream.of(JAVA + "storage/ConcurrentChunkStatusQueue.java")).toList();
+    private static final List<String> unpackSources = List.of(
+            JAVA + "storage/SubLevelStorageEngine.java",
+            JAVA + "storage/HoldingMapEngine.java",
+            JAVA + "migration/engine/StructureMigrationEngine.java",
+            JAVA + "migration/engine/MigrationRecoveryOps.java",
+            JAVA + "migration/engine/ChunkSectionMigrator.java",
+            JAVA + "migration/vault/InFlightTransferWal.java",
+            JAVA + "migration/vault/VaultFileOps.java",
+            JAVA + "migration/vault/StructureVaultStore.java");
     private static final List<String> twoPhaseSources = java.util.stream.Stream.concat(
             storageSources.stream(),
             java.util.stream.Stream.of(
@@ -48,6 +57,16 @@ final class SourcePins {
                     JAVA + "mixin/lifecycle/ServerSubLevelContainerLifecycleMixin.java",
                     JAVA + "mixin/compat/create/SchematicPlacePacketMixin.java")),
             Map.entry(LEAN + "TwoPhaseStorage.lean", twoPhaseSources),
+            Map.entry(LEAN + "UnpackCheckpoint.lean", unpackSources),
+            Map.entry("formal/tla/UnpackCheckpoint.tla", unpackSources),
+            Map.entry("formal/tla/UnpackCheckpoint.cfg", unpackSources),
+            Map.entry("formal/tla/CheckpointSave.tla", List.of(
+                    JAVA + "storage/SubLevelStorageEngine.java",
+                    JAVA + "storage/HoldingMapEngine.java",
+                    JAVA + "migration/engine/StructureMigrationEngine.java")),
+            Map.entry("formal/tla/CheckpointGate.tla", unpackSources),
+            Map.entry("formal/tla/CheckpointRecovery.tla", unpackSources),
+            Map.entry("formal/tla/CheckpointRecovery.cfg", unpackSources),
             Map.entry("formal/tla/AsyncTwoPhaseStorage.tla", asyncSources),
             Map.entry("formal/tla/AsyncTwoPhaseStorage.cfg", asyncSources),
             Map.entry(LEAN + "ChunkStatusAndTracking.lean", List.of(

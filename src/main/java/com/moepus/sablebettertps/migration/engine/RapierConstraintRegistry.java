@@ -39,10 +39,20 @@ public final class RapierConstraintRegistry {
             PhysicsConstraintHandle handle
     ) {}
 
+    public interface RopeEndpoints {
+        @Nullable RopeHandle sablebettertps$ropeHandle();
+        @Nullable UUID sablebettertps$startId();
+        @Nullable UUID sablebettertps$endId();
+    }
+
     public record RopeEntry(
             RopePhysicsObject rope,
             RopeHandle handle
-    ) {}
+    ) {
+        boolean current() {
+            return rope.isActive() && ((RopeEndpoints) rope).sablebettertps$ropeHandle() == handle;
+        }
+    }
 
     private static final class LevelEntries {
         final ObjectArrayList<ConstraintEntry> constraints = new ObjectArrayList<>();
@@ -99,7 +109,7 @@ public final class RapierConstraintRegistry {
             }
         }
         for (int i = entries.ropes.size() - 1; i >= 0; i--) {
-            if (!entries.ropes.get(i).rope().isActive()) {
+            if (!entries.ropes.get(i).current()) {
                 entries.ropes.remove(i);
             }
         }
@@ -152,30 +162,37 @@ public final class RapierConstraintRegistry {
             }
         }
 
+        collectRopes(entries, sourceId, sourceAnchor, consumer);
+    }
+
+    private static void collectRopes(LevelEntries entries, UUID sourceId, long sourceAnchor, EdgeConsumer consumer) {
         for (int i = entries.ropes.size() - 1; i >= 0; i--) {
             RopeEntry entry = entries.ropes.get(i);
-            if (!entry.rope().isActive()) {
+            if (!entry.current()) {
                 entries.ropes.remove(i);
                 continue;
             }
-            if (ropeTouchesSubLevel(entry.rope(), sourceId)) {
-                long anchor = ropeAnchorPos(entry.rope(), sourceAnchor);
+            RopeEndpoints ends = (RopeEndpoints) entry.rope();
+            UUID start = ends.sablebettertps$startId();
+            UUID end = ends.sablebettertps$endId();
+            boolean fromStart = sourceId.equals(start);
+            if (!fromStart && !sourceId.equals(end)) continue;
+            UUID other = fromStart ? end : start;
+            if (sourceId.equals(other)) continue;
+            long anchor = ropeAnchorPos(entry.rope(), fromStart, sourceAnchor);
+            if (other == null) {
+                // World or not yet attached: neither proves this is an internal tether.
                 consumer.acceptWorldAnchor(EdgeKind.DETACHABLE_TETHER, anchor, null, entry.handle());
+            } else {
+                consumer.acceptSubLevel(other, EdgeKind.DETACHABLE_TETHER, anchor, null, entry.handle());
             }
         }
     }
 
-    private static boolean ropeTouchesSubLevel(RopePhysicsObject rope, UUID subLevelId) {
-        // Check via reflection-free accessor or protected field via subclass helper if needed;
-        // RopePhysicsObject exposes getPoints() and tracks attachment in the same package/subclass.
-        // We check the first/last points against the sublevel only if attached via RopeAttachmentInspector.
-        return RopeAttachmentInspector.isAttachedTo(rope, subLevelId);
-    }
-
-    private static long ropeAnchorPos(RopePhysicsObject rope, long fallback) {
+    private static long ropeAnchorPos(RopePhysicsObject rope, boolean fromStart, long fallback) {
         var pts = rope.getPoints();
         if (pts != null && !pts.isEmpty()) {
-            Vector3dc p = pts.get(pts.size() - 1);
+            Vector3dc p = pts.get(fromStart ? pts.size() - 1 : 0);
             return BlockPos.asLong((int) Math.floor(p.x()), (int) Math.floor(p.y()), (int) Math.floor(p.z()));
         }
         return fallback;
@@ -196,35 +213,5 @@ public final class RapierConstraintRegistry {
                 @Nullable PhysicsConstraintHandle constraintHandle,
                 @Nullable RopeHandle ropeHandle
         );
-    }
-
-    /**
-     * Reads {@code RopePhysicsObject.startAttachmentSubLevel} without reflection using a lightweight
-     * protected field bridge when available, falling back to false if unavailable.
-     */
-    private static final class RopeAttachmentInspector {
-        private static final java.lang.reflect.Field START_SUBLEVEL_FIELD = resolveField();
-
-        private static java.lang.reflect.Field resolveField() {
-            try {
-                var f = RopePhysicsObject.class.getDeclaredField("startAttachmentSubLevel");
-                f.setAccessible(true);
-                return f;
-            } catch (ReflectiveOperationException ex) {
-                return null;
-            }
-        }
-
-        static boolean isAttachedTo(RopePhysicsObject rope, UUID subLevelId) {
-            if (START_SUBLEVEL_FIELD == null) {
-                return false;
-            }
-            try {
-                Object value = START_SUBLEVEL_FIELD.get(rope);
-                return value instanceof ServerSubLevel sub && subLevelId.equals(sub.getUniqueId());
-            } catch (IllegalAccessException ex) {
-                return false;
-            }
-        }
     }
 }

@@ -309,39 +309,50 @@ class VaultAndWalTest {
     }
 
     @Test
-    void walDeletesOnlyAfterAllAffectedDimensionsFlush() throws IOException {
-        Path vaultDir = tempDir.resolve("sable_vault_flush");
-        StructureVaultStore store = StructureVaultStore.open(vaultDir);
-        InFlightTransferWal wal = InFlightTransferWal.openUnderVault(vaultDir);
+    void cleanupFailuresKeepSealedDecisionUntilBothFilesAreGone() throws IOException {
+        var store = StructureVaultStore.open(tempDir);
+        var wal = InFlightTransferWal.openUnderVault(tempDir);
+        UUID tx = UUID.randomUUID(), archive = UUID.randomUUID(), id = UUID.randomUUID();
+        store.store(sampleArchive(archive, id, UUID.randomUUID()));
+        wal.beginStaging(tx, Operation.UNPACK, null, "minecraft:the_nether", archive, List.of(id));
+        assertTrue(store.stageUnlink(archive));
+        assertThrows(IOException.class, () -> wal.finishCommit(tx, store));
+        wal.markTargetDurable(tx);
 
-        UUID tpTx = UUID.randomUUID();
-        wal.beginStaging(tpTx, Operation.TELEPORT, "minecraft:overworld", "minecraft:the_nether", null, List.of(UUID.randomUUID()));
-        wal.markCommittedPendingFlush(tpTx);
+        var backup = store.unlinkingPath(archive);
+        withDeleteFailure(backup, () -> assertThrows(IOException.class, () -> wal.finishCommit(tx, store)));
+        assertTrue(store.listUnlinkingArchives().contains(archive));
+        assertTrue(wal.intersects(java.util.Set.of(id), java.util.Set.of()));
+        assertTrue(wal.intersects(java.util.Set.of(), java.util.Set.of(archive)));
+        assertEquals(State.TARGET_DURABLE, InFlightTransferWal.decode(Files.readAllBytes(wal.walPath(tx))).state());
 
-        UUID unpackArchive = UUID.randomUUID();
-        store.store(sampleArchive(unpackArchive, UUID.randomUUID(), UUID.randomUUID()));
-        UUID unpackTx = UUID.randomUUID();
-        wal.beginStaging(unpackTx, Operation.UNPACK, null, "minecraft:the_nether", unpackArchive, List.of(UUID.randomUUID()));
-        assertTrue(store.stageUnlink(unpackArchive));
-        wal.markCommittedPendingFlush(unpackTx);
+        withDeleteFailure(wal.walPath(tx), () -> assertThrows(IOException.class, () -> wal.finishCommit(tx, store)));
+        assertFalse(Files.exists(backup));
+        assertTrue(wal.intersects(java.util.Set.of(id), java.util.Set.of()));
+        var reopened = InFlightTransferWal.openUnderVault(tempDir);
+        assertEquals(State.TARGET_DURABLE, reopened.scanForRecovery().toRollForward().getFirst().state());
+        reopened.finishCommit(tx, store);
+        assertEquals(0, reopened.activeCount());
+        assertFalse(Files.exists(wal.walPath(tx)));
+    }
 
-        // Saving overworld alone does not finish cross-dim teleport or nether unpack.
-        assertTrue(wal.onDimensionSaved("minecraft:overworld").isEmpty());
-        assertTrue(Files.exists(wal.walPath(tpTx)));
-        assertTrue(Files.exists(wal.walPath(unpackTx)));
-
-        // Saving nether completes both transactions and lets caller finalize staged unlink.
-        List<WalRecord> completed = wal.onDimensionSaved("minecraft:the_nether");
-        assertEquals(2, completed.size());
-        for (WalRecord rec : completed) {
-            if (rec.operation() == Operation.UNPACK && rec.archiveId() != null) {
-                store.finalizeUnlinked(rec.archiveId());
+    static void withDeleteFailure(Path path, Runnable action) throws IOException {
+        if (java.io.File.separatorChar == 92) {
+            try (var ignored = java.nio.channels.FileChannel.open(path, java.nio.file.StandardOpenOption.READ,
+                    com.sun.nio.file.ExtendedOpenOption.NOSHARE_DELETE)) {
+                action.run();
             }
+            return;
         }
-        assertFalse(Files.exists(wal.walPath(tpTx)));
-        assertFalse(Files.exists(wal.walPath(unpackTx)));
-        assertFalse(Files.exists(store.unlinkingPath(unpackArchive)));
-        assertEquals(0, wal.activeCount());
+        var saved = Files.move(path, path.resolveSibling(path.getFileName() + ".saved"));
+        var blocker = Files.createFile(Files.createDirectory(path).resolve("busy"));
+        try {
+            action.run();
+        } finally {
+            Files.delete(blocker);
+            Files.delete(path);
+            Files.move(saved, path);
+        }
     }
 
     @Test

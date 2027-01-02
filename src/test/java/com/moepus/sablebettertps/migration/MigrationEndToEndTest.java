@@ -27,7 +27,12 @@ import com.moepus.sablebettertps.migration.vault.InFlightTransferWal;
 import com.moepus.sablebettertps.migration.vault.StructureArchiveCodec;
 import com.moepus.sablebettertps.migration.vault.StructureDirectorySavedData;
 import com.moepus.sablebettertps.migration.vault.StructureVaultStore;
+import com.moepus.sablebettertps.storage.AsyncSaveScope;
 import com.moepus.sablebettertps.storage.HoldingFixture;
+import com.moepus.sablebettertps.storage.CheckedSubLevelStorage;
+import com.moepus.sablebettertps.storage.HoldingGroupAccess;
+import com.moepus.sablebettertps.storage.StorageReadStatus;
+import com.moepus.sablebettertps.storage.SubLevelStorageEngine;
 import com.moepus.sablebettertps.storage.WovenClasses;
 import dev.ryanhcode.sable.SableConfig;
 import dev.ryanhcode.sable.api.block.BlockEntitySubLevelActor;
@@ -177,6 +182,630 @@ final class MigrationEndToEndTest {
         WovenClasses.run(getClass(), "runAirOnlyChunkAuxLightAndFailureRollbackE2E", dir);
     }
 
+    @Test
+    void partialRecoveryKeepsGroupUntilAllMembersAreDurable(@TempDir Path dir) throws Throwable {
+        WovenClasses.run(getClass(), "runPartialRecovery", dir);
+    }
+
+    static void runPartialRecovery(Path dir) throws Exception {
+        UUID archive = UUID.randomUUID();
+        UUID first = UUID.randomUUID();
+        UUID second = UUID.randomUUID();
+        UUID tx = UUID.randomUUID();
+        var vault = StructureVaultStore.open(dirPathVault(dir));
+        var wal = InFlightTransferWal.openUnderVault(dirPathVault(dir));
+        var members = List.of(dummyArchive(archive, first).subLevels().getFirst(),
+                dummyArchive(archive, second).subLevels().getFirst());
+        vault.store(new StructureArchiveCodec.StructureArchive(archive, first, System.currentTimeMillis(),
+                "Group", 2, Level.OVERWORLD.location().toString(), members));
+        wal.beginStaging(tx, InFlightTransferWal.Operation.UNPACK, null,
+                Level.OVERWORLD.location().toString(), archive, List.of(first, second));
+        assertTrue(vault.stageUnlink(archive));
+        wal.markCommittedPendingFlush(tx);
+        try (var env = new E2EEnvironment(dir)) {
+            env.createPopulatedShip(env.overworld, first, 0, 0, 4, "Persisted",
+                    new Vector3d(100, 80, 100), new Vector3d(), new Vector3d());
+            env.overworld.map.saveAll();
+        }
+        try (var env = new E2EEnvironment(dir)) {
+            StructureMigrationEngine.onServerStarted(env.server);
+            try {
+                StructureMigrationEngine.onLevelSave(env.overworld);
+                assertTrue(Files.exists(wal.walPath(tx)));
+                assertTrue(Files.exists(vault.unlinkingPath(archive)));
+                assertFalse(Files.exists(vault.archivePath(archive)));
+                env.createPopulatedShip(env.overworld, second, 1, 0, 4, "Restored",
+                        new Vector3d(164, 80, 100), new Vector3d(), new Vector3d());
+                checkpoint(env.overworld, false);
+                assertFalse(Files.exists(wal.walPath(tx)));
+                assertFalse(Files.exists(vault.unlinkingPath(archive)));
+            } finally {
+                StructureMigrationEngine.onServerStopping(env.server);
+                StructureMigrationEngine.onServerStopped(env.server);
+            }
+        }
+        checkReopened(dir.resolve("overworld"), first, new Vector3d(100, 80, 100));
+        checkReopened(dir.resolve("overworld"), second, new Vector3d(164, 80, 100));
+    }
+
+    @Test
+    void immediateSameDimensionUnpackSurvivesFirstCheckpointAndRetry(@TempDir Path dir) throws Throwable {
+        WovenClasses.run(getClass(), "runUnpackCheckpoint", dir);
+    }
+
+    @Test
+    void unreadableLegacyEvidenceCannotConsumeAnArchive(@TempDir Path dir) throws Throwable {
+        WovenClasses.run(getClass(), "runUnreadableRecovery", dir);
+    }
+
+    static void runUnreadableRecovery(Path dir) throws Exception {
+        var vault = StructureVaultStore.open(dirPathVault(dir));
+        var wal = InFlightTransferWal.openUnderVault(dirPathVault(dir));
+        UUID tx = UUID.randomUUID(), archive = UUID.randomUUID(), id = UUID.randomUUID();
+        vault.store(dummyArchive(archive, id));
+        wal.beginStaging(tx, InFlightTransferWal.Operation.UNPACK, null,
+                Level.OVERWORLD.location().toString(), archive, List.of(id));
+        assertTrue(vault.stageUnlink(archive));
+        wal.markCommittedPendingFlush(tx);
+        try (var env = new E2EEnvironment(dir)) {
+            Files.write(dir.resolve("overworld/r.7.8.slvlr"), new byte[]{1});
+            assertEquals(StorageReadStatus.IO_ERROR, disk(env.overworld).persisted(id));
+            StructureMigrationEngine.onServerStarted(env.server);
+            try {
+                env.pumpTicks(21);
+                assertTrue(Files.exists(wal.walPath(tx)));
+                assertTrue(Files.exists(vault.unlinkingPath(archive)));
+                assertFalse(Files.exists(vault.archivePath(archive)));
+            } finally {
+                StructureMigrationEngine.onServerStopping(env.server);
+                StructureMigrationEngine.onServerStopped(env.server);
+            }
+        }
+    }
+
+    @Test
+    void retryDuringRollbackDoesNotInvalidateTheClaim(@TempDir Path dir) throws Throwable {
+        WovenClasses.run(getClass(), "runClaimRetry", dir);
+    }
+
+    static void runClaimRetry(Path dir) throws Exception {
+        UUID id = UUID.randomUUID(), tx = UUID.randomUUID(), orphan = UUID.randomUUID();
+        UUID archive;
+        try (var env = new E2EEnvironment(dir)) {
+            StructureMigrationEngine.onServerStarted(env.server);
+            try {
+                env.createPopulatedShip(env.overworld, id, 0, 0, 4, "Claim",
+                        new Vector3d(100, 80, 100), new Vector3d(), new Vector3d());
+                var pack = SableStructureApi.get().pack(PackRequest.of(Level.OVERWORLD, id), members -> {
+                    var tag = new CompoundTag();
+                    tag.putUUID("claim", id);
+                    return tag;
+                });
+                env.pumpTicks(1);
+                archive = pack.getNow(null).archiveId();
+            } finally {
+                StructureMigrationEngine.onServerStopping(env.server);
+                StructureMigrationEngine.onServerStopped(env.server);
+            }
+        }
+
+        var store = StructureVaultStore.open(dirPathVault(dir));
+        var wal = InFlightTransferWal.openUnderVault(dirPathVault(dir));
+        wal.beginStaging(tx, InFlightTransferWal.Operation.UNPACK, null,
+                Level.OVERWORLD.location().toString(), archive, List.of(id));
+        assertTrue(store.stageUnlink(archive));
+        store.store(dummyArchive(orphan, UUID.randomUUID()));
+        assertTrue(store.stageUnlink(orphan));
+        var blocker = Files.createDirectory(store.archivePath(archive));
+        var busy = Files.createFile(blocker.resolve("busy"));
+        try (var env = new E2EEnvironment(dir)) {
+            StructureMigrationEngine.onServerStarted(env.server);
+            try {
+                var api = SableStructureApi.get();
+                var target = new Vector3d(164, 80, 100);
+                var blocked = api.unpack(archive, data -> fail("Authorization before rollback"));
+                var uncertain = api.unpack(UnpackRequest.of(orphan, Level.OVERWORLD, target));
+                env.pumpTicks(2);
+                assertEquals(MigrationStatus.PREFLIGHT_FAILED, blocked.getNow(null).status());
+                assertEquals(MigrationStatus.PREFLIGHT_FAILED, uncertain.getNow(null).status());
+                assertTrue(Files.exists(wal.walPath(tx)));
+                Files.delete(busy);
+                Files.delete(blocker);
+                var retry = api.unpack(archive, data -> id.equals(data.getUUID("claim"))
+                        ? UnpackRequest.of(archive, Level.OVERWORLD, target) : null);
+                env.pumpTicks(1);
+                assertEquals(MigrationStatus.SUCCESS, retry.getNow(null).status());
+                assertNotNull(env.overworld.container.getSubLevel(id));
+                assertFalse(Files.exists(wal.walPath(tx)));
+                var replay = api.unpack(UnpackRequest.of(archive, Level.OVERWORLD, target));
+                env.pumpTicks(1);
+                assertEquals(MigrationStatus.ARCHIVE_NOT_FOUND, replay.getNow(null).status());
+            } finally {
+                StructureMigrationEngine.onServerStopping(env.server);
+                StructureMigrationEngine.onServerStopped(env.server);
+            }
+        }
+    }
+
+    @Test
+    void teardownFailureDoesNotSkipOtherHooksOrSourceRemoval(@TempDir Path dir) throws Throwable {
+        WovenClasses.run(getClass(), "runTeardownFailure", dir);
+    }
+
+    static void runTeardownFailure(Path dir) throws Exception {
+        UUID id = UUID.randomUUID();
+        try (var env = new E2EEnvironment(dir)) {
+            StructureMigrationEngine.onServerStarted(env.server);
+            try {
+                var src = (TestContainer) env.overworld.container;
+                env.createPopulatedShip(env.overworld, id, 0, 0, 4, "Callbacks",
+                        new Vector3d(100, 80, 100), new Vector3d(), new Vector3d());
+                var first = new CleanupProbe(id, true);
+                var second = new CleanupProbe(id, false);
+                SableStructureApi.registerMigrationContributor(first);
+                SableStructureApi.registerMigrationContributor(second);
+                src.failOnce = true;
+                var move = SableStructureApi.get().pack(PackRequest.of(Level.OVERWORLD, id));
+                env.pumpTicks(1);
+                assertEquals(MigrationStatus.SUCCESS, move.getNow(null).status());
+                assertEquals(2, first.probes);
+                assertEquals(1, second.removals);
+                assertNull(src.getSubLevel(id));
+            } finally {
+                StructureMigrationEngine.onServerStopping(env.server);
+                StructureMigrationEngine.onServerStopped(env.server);
+            }
+        }
+    }
+
+    private static final class CleanupProbe implements StructureMigrationContributor {
+        final UUID owner;
+        final boolean fail;
+        int probes;
+        int removals;
+
+        CleanupProbe(UUID owner, boolean fail) {
+            this.owner = owner;
+            this.fail = fail;
+        }
+
+        @Override public String modId() { return "cleanup_" + owner + "_" + fail; }
+        @Override public boolean mayAffect(MigrationQuery query) {
+            if (!owner.equals(query.subLevelId())) return false;
+            if (++probes == 2 && fail) throw new IllegalStateException("Injected teardown failure");
+            return true;
+        }
+        @Override public boolean capture(MigrationQuery query, CompoundTag data) { return false; }
+        @Override public void beforeSourceRemove(MigrationQuery query) { removals++; }
+        @Override public void restore(ServerLevel level, ServerSubLevel sub, PlotDelta delta, CompoundTag data) {
+            fail("No contributor payload was captured");
+        }
+    }
+
+    @Test
+    void sourceFailureCannotReturnSuccessOrReleaseTheGate(@TempDir Path dir) throws Throwable {
+        WovenClasses.run(getClass(), "runSourceFailure", dir);
+    }
+
+    static void runSourceFailure(Path dir) throws Exception {
+        checkSourceFailure(dir.resolve("pack"), false);
+        checkSourceFailure(dir.resolve("teleport"), true);
+    }
+
+    private static void checkSourceFailure(Path dir, boolean teleport) throws Exception {
+        UUID id = UUID.randomUUID();
+        try (var env = new E2EEnvironment(dir)) {
+            var src = (TestContainer) env.overworld.container;
+            StructureMigrationEngine.onServerStarted(env.server);
+            try {
+                var api = SableStructureApi.get();
+                var live = env.createPopulatedShip(env.overworld, id, 0, 0, 4, "Pending",
+                        new Vector3d(100, 80, 100), new Vector3d(), new Vector3d());
+                env.overworld.map.saveAll();
+                src.refuseRemoval = true;
+                src.throwOnRemoval = teleport;
+                var move = teleport ? api.teleport(toNether(id)) : api.pack(PackRequest.of(Level.OVERWORLD, id));
+                env.pumpTicks(1);
+                var result = move.getNow(null);
+                assertEquals(MigrationStatus.INTERNAL_ERROR, result.status());
+                assertEquals(id, result.primarySubLevelId());
+                assertSame(live, src.getSubLevel(id));
+                var wal = InFlightTransferWal.openUnderVault(dirPathVault(dir));
+                assertEquals(1, wal.scanForRecovery().toRollForward().size());
+                var blocked = teleport ? api.delete(Level.NETHER, id)
+                        : api.unpack(result.archiveId(), data -> fail("Pending archive must not be authorized"));
+                env.pumpTicks(1);
+                assertEquals(MigrationStatus.PREFLIGHT_FAILED, blocked.getNow(null).status());
+                src.refuseRemoval = false;
+                env.pumpTicks(20);
+                assertNull(src.getSubLevel(id));
+                assertTrue(wal.scanForRecovery().toRollForward().isEmpty());
+                env.overworld.storage.flush();
+                assertEquals(StorageReadStatus.ABSENT, disk(env.overworld).persisted(id));
+                if (teleport) {
+                    assertEquals(StorageReadStatus.PRESENT, disk(env.nether).persisted(id));
+                } else {
+                    var release = api.unpack(UnpackRequest.of(result.archiveId(), Level.OVERWORLD,
+                            new Vector3d(164, 80, 100)));
+                    env.pumpTicks(1);
+                    assertEquals(MigrationStatus.SUCCESS, release.getNow(null).status());
+                }
+            } finally {
+                StructureMigrationEngine.onServerStopping(env.server);
+                StructureMigrationEngine.onServerStopped(env.server);
+            }
+        }
+    }
+
+    @Test
+    void restartBeforeSealRetiresPersistedTargetBeforeReactivatingArchive(@TempDir Path dir) throws Throwable {
+        WovenClasses.run(getClass(), "runRestartBeforeSeal", dir);
+    }
+
+    static void runRestartBeforeSeal(Path dir) throws Exception {
+        UUID tx = UUID.randomUUID(), archive = UUID.randomUUID(), id = UUID.randomUUID();
+        var vault = StructureVaultStore.open(dirPathVault(dir));
+        var wal = InFlightTransferWal.openUnderVault(dirPathVault(dir));
+        vault.store(dummyArchive(archive, id));
+        wal.beginStaging(tx, InFlightTransferWal.Operation.UNPACK, null,
+                Level.OVERWORLD.location().toString(), archive, List.of(id));
+        assertTrue(vault.stageUnlink(archive));
+        try (var env = new E2EEnvironment(dir)) {
+            env.createPopulatedShip(env.overworld, id, 0, 0, 4, "Provisional",
+                    new Vector3d(100, 80, 100), new Vector3d(), new Vector3d());
+            env.overworld.map.saveAll();
+            assertEquals(StorageReadStatus.PRESENT, disk(env.overworld).persisted(id));
+        }
+        try (var env = new E2EEnvironment(dir)) {
+            StructureMigrationEngine.onServerStarted(env.server);
+            try {
+                assertTrue(SableStructureApi.get().archivedIds().contains(archive));
+                assertFalse(Files.exists(wal.walPath(tx)));
+                env.overworld.storage.flush();
+                assertEquals(StorageReadStatus.ABSENT, disk(env.overworld).persisted(id));
+            } finally {
+                StructureMigrationEngine.onServerStopping(env.server);
+                StructureMigrationEngine.onServerStopped(env.server);
+            }
+        }
+    }
+
+    private enum SaveCase { SYNC, ASYNC, DIRECT_FLUSH, FAILED_RETIRE, INCOMPLETE_RETIRE, FAILED_PUBLICATION }
+
+    static void runUnpackCheckpoint(Path dir) throws Exception {
+        for (var mode : SaveCase.values()) checkUnpackCheckpoint(dir.resolve(mode.name()), mode);
+    }
+
+    private static void checkUnpackCheckpoint(Path root, SaveCase mode) throws Exception {
+        UUID id = UUID.randomUUID();
+        var target = new Vector3d(mode == SaveCase.ASYNC ? 100 : 164, 80, 100);
+        var folder = root.resolve("overworld");
+        var blocker = folder.resolve(".tx_journal.tmp");
+        try (var env = new E2EEnvironment(root)) {
+            StructureMigrationEngine.onServerStarted(env.server);
+            try {
+                var level = env.overworld;
+                var old = env.createPopulatedShip(level, id, 0, 0, 4, "Checkpoint",
+                        new Vector3d(100, 80, 100), new Vector3d(), new Vector3d());
+                level.map.saveAll();
+                assertNotNull(old.getLastSerializationPointer());
+                var api = SableStructureApi.get();
+                var pack = api.pack(PackRequest.of(Level.OVERWORLD, id));
+                env.pumpTicks(4);
+                assertEquals(MigrationStatus.SUCCESS, pack.getNow(null).status());
+                var archive = pack.join().archiveId();
+                var vault = dirPathVault(root);
+                var backup = vault.resolve(archive + ".dat.unlinking");
+                var request = UnpackRequest.of(archive, Level.OVERWORLD, target);
+                if (mode == SaveCase.DIRECT_FLUSH || mode == SaveCase.FAILED_PUBLICATION) level.storage.flush();
+                if (mode == SaveCase.INCOMPLETE_RETIRE) {
+                    var damaged = Files.write(folder.resolve("r.7.8.slvlr"), new byte[]{1});
+                    var denied = api.unpack(request);
+                    env.pumpTicks(1);
+                    assertEquals(MigrationStatus.PREFLIGHT_FAILED, denied.getNow(null).status());
+                    assertTrue(api.archivedIds().contains(archive));
+                    Files.delete(damaged);
+                }
+                if (mode == SaveCase.FAILED_RETIRE || mode == SaveCase.FAILED_PUBLICATION) {
+                    Files.createDirectory(blocker);
+                    var denied = api.unpack(request);
+                    env.pumpTicks(4);
+                    assertEquals(mode == SaveCase.FAILED_RETIRE ? MigrationStatus.PREFLIGHT_FAILED
+                            : MigrationStatus.STAGE_FAILED, denied.getNow(null).status());
+                    assertTrue(Files.exists(vault.resolve(archive + ".dat")));
+                    assertNull(level.container.getSubLevel(id));
+                    Files.delete(blocker);
+                }
+                var unpack = api.unpack(request);
+                env.pumpTicks(4);
+                assertEquals(MigrationStatus.SUCCESS, unpack.getNow(null).status(), mode.name());
+                var restored = (ServerSubLevel) level.container.getSubLevel(id);
+                assertNotSame(old, restored);
+                assertTrue(disk(level).durable(id, restored.getLastSerializationPointer()));
+                assertFalse(Files.exists(backup));
+                if (mode == SaveCase.ASYNC) {
+                    // Exact old slot reuse: an evicted member must hydrate from the new generation.
+                    var pos = restored.getLastSerializationPointer().chunkPos();
+                    level.map.moveToUnloaded(restored, pos);
+                    level.clearInMemoryHoldingChunks();
+                    ((HoldingGroupAccess) level.map).sablebettertps$engine().getOrLoadHoldingChunk(pos, false);
+                    assertNotNull(level.map.getHoldingSubLevel(id));
+                }
+                checkpoint(level, mode == SaveCase.ASYNC);
+                assertNotNull(restored.getLastSerializationPointer(), mode.name());
+                assertFalse(Files.exists(backup));
+            } finally {
+                StructureMigrationEngine.onServerStopping(env.server);
+                StructureMigrationEngine.onServerStopped(env.server);
+            }
+        }
+        checkReopened(folder, id, target);
+    }
+
+    @Test
+    void firstCommitDoesNotDependOnWorldSave(@TempDir Path dir) throws Throwable {
+        WovenClasses.run(getClass(), "runFirstCommit", dir);
+    }
+
+    private enum FollowUp { REPACK, DISMANTLE, TELEPORT }
+
+    static void runFirstCommit(Path dir) throws Exception {
+        for (var mode : FollowUp.values()) checkFirstCommit(dir.resolve(mode.name()), mode);
+    }
+
+    private static void checkFirstCommit(Path dir, FollowUp mode) throws Exception {
+        UUID id = UUID.randomUUID();
+        UUID archive;
+        try (var env = new E2EEnvironment(dir)) {
+            StructureMigrationEngine.onServerStarted(env.server);
+            try {
+                var level = env.overworld;
+                var api = SableStructureApi.get();
+                env.createPopulatedShip(level, id, 0, 0, 4, "Source",
+                        new Vector3d(100, 80, 100), new Vector3d(), new Vector3d());
+                level.map.saveAll();
+                var pack = api.pack(PackRequest.of(Level.OVERWORLD, id));
+                env.pumpTicks(1);
+                archive = pack.getNow(null).archiveId();
+                var untouched = env.createPopulatedShip(level, UUID.randomUUID(), 2, 0, 4, "Unrelated",
+                        new Vector3d(164, 80, 100), new Vector3d(), new Vector3d());
+                var unpack = api.unpack(UnpackRequest.of(archive, Level.OVERWORLD, new Vector3d(164, 80, 100)));
+                env.pumpTicks(1);
+                assertEquals(MigrationStatus.SUCCESS, unpack.getNow(null).status());
+                var live = (ServerSubLevel) level.container.getSubLevel(id);
+                assertNull(untouched.getLastSerializationPointer(), "No dimension-wide save");
+                if (mode == FollowUp.REPACK) {
+                    var repack = api.pack(PackRequest.of(Level.OVERWORLD, id));
+                    env.pumpTicks(1);
+                    assertEquals(MigrationStatus.SUCCESS, repack.getNow(null).status());
+                } else if (mode == FollowUp.DISMANTLE) {
+                    level.container.removeSubLevel(live, dev.ryanhcode.sable.sublevel.storage.SubLevelRemovalReason.REMOVED);
+                } else {
+                    verifyTeleportBarrier(env, live);
+                    checkpoint(level, false); // No target save event before restart.
+                }
+            } finally {
+                StructureMigrationEngine.onServerStopping(env.server);
+                StructureMigrationEngine.onServerStopped(env.server);
+            }
+        }
+        try (var env = new E2EEnvironment(dir)) {
+            StructureMigrationEngine.onServerStarted(env.server);
+            try {
+                var active = SableStructureApi.get().archivedIds();
+                assertFalse(active.contains(archive));
+                assertEquals(mode == FollowUp.REPACK ? 1 : 0, active.size());
+                assertEquals(StorageReadStatus.ABSENT, disk(env.overworld).persisted(id));
+                assertEquals(mode == FollowUp.TELEPORT ? StorageReadStatus.PRESENT : StorageReadStatus.ABSENT,
+                        disk(env.nether).persisted(id));
+            } finally {
+                StructureMigrationEngine.onServerStopping(env.server);
+                StructureMigrationEngine.onServerStopped(env.server);
+            }
+        }
+    }
+
+    private static TeleportRequest toNether(UUID id) {
+        return new TeleportRequest(Level.OVERWORLD, id, Level.NETHER, new Vector3d(30, 100, 30),
+                null, true, false, TetherPolicy.FAIL_ON_EXTERNAL);
+    }
+
+    private static void verifyTeleportBarrier(E2EEnvironment env, ServerSubLevel live) throws IOException {
+        var id = live.getUniqueId();
+        var api = SableStructureApi.get();
+        var blocker = Files.createDirectory(env.rootDir.resolve("nether/.tx_journal.tmp"));
+        var refused = api.teleport(toNether(id));
+        env.pumpTicks(4);
+        assertEquals(MigrationStatus.STAGE_FAILED, refused.getNow(null).status());
+        assertSame(live, env.overworld.container.getSubLevel(id));
+        assertNull(env.nether.container.getSubLevel(id));
+        assertTrue(disk(env.overworld).durable(id, live.getLastSerializationPointer()));
+        Files.delete(blocker);
+        var tp = api.teleport(toNether(id));
+        env.pumpTicks(4);
+        assertEquals(MigrationStatus.SUCCESS, tp.getNow(null).status());
+        assertEquals(StorageReadStatus.PRESENT, disk(env.nether).persisted(id));
+    }
+
+    @Test
+    void sealedUnpackRetainsDecisionThroughLockedBackupAndRemoval(@TempDir Path dir) throws Throwable {
+        WovenClasses.run(getClass(), "runLockedCleanup", dir);
+    }
+
+    static void runLockedCleanup(Path dir) throws Exception {
+        UUID tx = UUID.randomUUID(), archive = UUID.randomUUID(), id = UUID.randomUUID();
+        var store = StructureVaultStore.open(dirPathVault(dir));
+        var wal = InFlightTransferWal.openUnderVault(dirPathVault(dir));
+        store.store(dummyArchive(archive, id));
+        wal.beginStaging(tx, InFlightTransferWal.Operation.UNPACK, null,
+                Level.OVERWORLD.location().toString(), archive, List.of(id));
+        assertTrue(store.stageUnlink(archive));
+        try (var env = new E2EEnvironment(dir)) {
+            var level = env.overworld;
+            var live = env.createPopulatedShip(level, id, 0, 0, 4, "Sealed",
+                    new Vector3d(100, 80, 100), new Vector3d(), new Vector3d());
+            level.map.saveAll();
+            wal.markTargetDurable(tx);
+            try {
+                VaultAndWalTest.withDeleteFailure(store.unlinkingPath(archive), () -> {
+                    StructureMigrationEngine.onServerStarted(env.server);
+                    var api = SableStructureApi.get();
+                    assertTrue(Files.exists(wal.walPath(tx)));
+                    var pack = api.pack(PackRequest.of(Level.OVERWORLD, id));
+                    env.pumpTicks(1);
+                    assertEquals(MigrationStatus.PREFLIGHT_FAILED, pack.getNow(null).status());
+                    var tp = api.teleport(toNether(id));
+                    env.pumpTicks(1);
+                    assertEquals(MigrationStatus.PREFLIGHT_FAILED, tp.getNow(null).status());
+                    var delete = api.delete(Level.OVERWORLD, id);
+                    env.pumpTicks(1);
+                    assertEquals(MigrationStatus.PREFLIGHT_FAILED, delete.getNow(null).status());
+                    level.container.removeSubLevel(live, dev.ryanhcode.sable.sublevel.storage.SubLevelRemovalReason.REMOVED);
+                });
+                level.storage.flush();
+                env.pumpTicks(20);
+                assertFalse(Files.exists(wal.walPath(tx)));
+                assertFalse(Files.exists(store.unlinkingPath(archive)));
+                assertFalse(Files.exists(store.archivePath(archive)));
+            } finally {
+                StructureMigrationEngine.onServerStopping(env.server);
+                StructureMigrationEngine.onServerStopped(env.server);
+            }
+        }
+    }
+
+    @Test
+    void durableReceiptRequiresCurrentIndexOwnerAndNoOverlay(@TempDir Path dir) throws Throwable {
+        WovenClasses.run(getClass(), "runReceipt", dir);
+    }
+
+    static void runReceipt(Path dir) throws Exception {
+        try (var env = new E2EEnvironment(dir)) {
+            UUID id = UUID.randomUUID();
+            var ship = env.createPopulatedShip(env.overworld, id, 0, 0, 4, "Receipt",
+                    new Vector3d(100, 80, 100), new Vector3d(), new Vector3d());
+            env.overworld.map.saveAll();
+            var disk = disk(env.overworld);
+            var pointer = ship.getLastSerializationPointer();
+            assertTrue(disk.durable(id, pointer));
+            assertFalse(disk.durable(UUID.randomUUID(), pointer));
+            var data = disk.load(pointer.chunkPos(), pointer.local()).value().fullTag();
+            assertTrue(disk.stage(pointer, data));
+            assertFalse(disk.durable(id, pointer));
+            disk.flush();
+            var extra = disk.allocate(pointer.chunkPos(), data);
+            assertNotNull(extra);
+            disk.flush();
+            assertFalse(disk.durable(id, extra));
+            assertTrue(disk.stage(pointer.chunkPos(), disk.read(pointer.chunkPos()).value()));
+            assertFalse(disk.durable(id, pointer));
+            disk.flush();
+            assertTrue(disk.durable(id, pointer));
+        }
+    }
+
+    private static SubLevelStorageEngine disk(E2ELevel level) {
+        return ((CheckedSubLevelStorage) level.storage).sablebettertps$coordinator();
+    }
+
+    private static void checkpoint(E2ELevel level, boolean async) {
+        Boolean previous = AsyncSaveScope.enter(async);
+        try {
+            level.map.saveAll();
+            StructureMigrationEngine.onLevelSave(level);
+        } finally {
+            AsyncSaveScope.exit(previous);
+        }
+    }
+
+    private static void checkReopened(Path folder, UUID id, Vector3dc target) throws IOException {
+        try (var disk = new SubLevelStorageEngine(folder)) {
+            var pos = new ChunkPos(BlockPos.containing(target.x(), target.y(), target.z()));
+            var index = disk.read(pos).value();
+            assertNotNull(index);
+            assertEquals(1, index.getSubLevelPointers().size());
+            var data = disk.load(pos, index.getSubLevelPointers().iterator().next()).value();
+            assertNotNull(data);
+            assertEquals(id, data.uuid());
+            assertEquals(target.x(), data.pose().position().x(), 1e-6);
+        }
+    }
+
+    @Test
+    void onlyInternalRopesMayBePacked(@TempDir Path dir) throws Throwable {
+        WovenClasses.run(getClass(), "runRopePack", dir);
+    }
+
+    private static final class ProbeRope extends RopePhysicsObject {
+        ProbeRope(ServerLevel level) {
+            super(List.of(new Vector3d(100, 80, 100), new Vector3d(101, 80, 100)), 0.1);
+            activate(level);
+        }
+
+        void activate(ServerLevel level) {
+            active = true;
+            handle = (RopeHandle) java.lang.reflect.Proxy.newProxyInstance(
+                    RopeHandle.class.getClassLoader(), new Class<?>[]{RopeHandle.class}, (p, m, a) -> null);
+            RapierConstraintRegistry.recordRope(level, this, handle);
+        }
+
+        void attach(ServerSubLevel start, ServerSubLevel end) {
+            setAttachment(RopeHandle.AttachmentPoint.START, points.getFirst(), start);
+            setAttachment(RopeHandle.AttachmentPoint.END, points.getLast(), end);
+        }
+    }
+
+    static void runRopePack(Path dir) throws Exception {
+        try (var env = new E2EEnvironment(dir)) {
+            StructureMigrationEngine.onServerStarted(env.server);
+            try {
+                var ship = env.createPopulatedShip(env.overworld, UUID.randomUUID(), 0, 0, -4, "Rope",
+                        new Vector3d(100, 80, 100), new Vector3d(), new Vector3d());
+                var other = env.createPopulatedShip(env.overworld, UUID.randomUUID(), 1, 0, -4, "Other",
+                        new Vector3d(101, 80, 100), new Vector3d(), new Vector3d());
+                var rope = new ProbeRope(env.overworld);
+                rope.attach(ship, null);
+                checkBlocked(env, ship, 101);
+                rope.attach(null, ship);
+                checkBlocked(env, ship, 100);
+                rope.attach(ship, other);
+                checkBlocked(env, ship, 101);
+                checkBlocked(env, other, 100);
+                rope.onRemoved();
+                rope.activate(env.overworld);
+                rope.setAttachment(RopeHandle.AttachmentPoint.START, new Vector3d(), other);
+                checkBlocked(env, other, 101);
+                rope.attach(ship, ship);
+                var removed = new ProbeRope(env.overworld);
+                removed.attach(null, ship);
+                removed.onRemoved();
+                var api = SableStructureApi.get();
+                var pack = api.pack(PackRequest.of(Level.OVERWORLD, ship.getUniqueId()));
+                env.pumpTicks(4);
+                assertEquals(MigrationStatus.SUCCESS, pack.getNow(null).status());
+                assertEquals(1, pack.join().affectedSubLevelCount());
+                assertSame(other, env.overworld.container.getSubLevel(other.getUniqueId()));
+                var unpack = api.unpack(UnpackRequest.of(pack.join().archiveId(), Level.NETHER, new Vector3d(3, 84, 6)));
+                env.pumpTicks(4);
+                assertEquals(MigrationStatus.SUCCESS, unpack.getNow(null).status());
+                assertNotNull(env.nether.container.getSubLevel(ship.getUniqueId()));
+            } finally {
+                StructureMigrationEngine.onServerStopping(env.server);
+                StructureMigrationEngine.onServerStopped(env.server);
+            }
+        }
+    }
+
+    private static void checkBlocked(E2EEnvironment env, ServerSubLevel ship, int anchorX) {
+        var api = SableStructureApi.get();
+        var pack = api.pack(PackRequest.of(Level.OVERWORLD, ship.getUniqueId()));
+        env.pumpTicks(4);
+        assertEquals(MigrationStatus.EXTERNAL_TETHER_BLOCKED, pack.getNow(null).status());
+        assertEquals(new BlockPos(anchorX, 80, 100), pack.join().blockingPos());
+        assertSame(ship, env.overworld.container.getSubLevel(ship.getUniqueId()));
+        assertTrue(api.archivedIds().isEmpty());
+    }
+
     // -------------------------------------------------------------------------
     // (a) Pack -> Unpack cross-dimension + PlotDelta + Contributor + Anti-dupe
     // -------------------------------------------------------------------------
@@ -242,6 +871,7 @@ final class MigrationEndToEndTest {
                 assertEquals(posOnB, blocked.getNow(null).blockingPos());
                 assertTrue(api.archivedIds().isEmpty());
                 group.external = false;
+                new ProbeRope(env.overworld).attach(shipB, shipA);
 
                 // 1. Pack connected component
                 CompletableFuture<MigrationResult> packFuture = SableStructureApi.get().pack(
@@ -285,7 +915,8 @@ final class MigrationEndToEndTest {
                 env.pumpTicks(2);
                 assertEquals(MigrationStatus.INVALID_REQUEST, unclaimed.getNow(null).status());
 
-                for (int attempt = 1; attempt <= 2; attempt++) {
+                for (int attempt = 1; attempt <= 3; attempt++) {
+                    if (attempt == 3) group.failDecisionIn = vaultDir.resolve("in_flight");
                     var failed = api.unpack(archiveId, metadata -> request);
                     env.pumpTicks(2);
                     assertEquals(MigrationStatus.STAGE_FAILED, failed.getNow(null).status());
@@ -294,6 +925,10 @@ final class MigrationEndToEndTest {
                     assertNull(env.nether.container.getSubLevel(shipBId));
                     assertTrue(api.archivedIds().contains(archiveId));
                 }
+                assertTrue(group.publishedBeforeRollback, "WAL failure must exercise already published slots");
+                env.nether.storage.flush();
+                assertEquals(StorageReadStatus.ABSENT, disk(env.nether).persisted(shipAId));
+                assertEquals(StorageReadStatus.ABSENT, disk(env.nether).persisted(shipBId));
                 CompletableFuture<MigrationResult> unpackFuture = api.unpack(archiveId,
                         data -> shipAId.equals(data.getUUID("claim")) ? request : null);
                 env.pumpTicks(4);
@@ -350,12 +985,10 @@ final class MigrationEndToEndTest {
                 assertNotNull(customData);
                 assertEquals(deltaB.translate(posOnB).asLong(), customData.copyTag().getLong("LinkedTargetPos"));
 
-                // Staged unlink before save, physically deleted with zero tombstones after LevelEvent.Save
                 assertFalse(Files.exists(vaultDir.resolve(packRes.archiveId() + ".dat")));
-                assertTrue(Files.exists(vaultDir.resolve(packRes.archiveId() + ".dat.unlinking")));
-                StructureMigrationEngine.onLevelSave(env.overworld);
-                StructureMigrationEngine.onLevelSave(env.nether);
                 assertFalse(Files.exists(vaultDir.resolve(packRes.archiveId() + ".dat.unlinking")));
+                assertTrue(disk(env.nether).durable(shipAId, newA.getLastSerializationPointer()));
+                assertTrue(disk(env.nether).durable(shipBId, newB.getLastSerializationPointer()));
                 try (var walStream = Files.list(vaultDir.resolve("in_flight"))) {
                     assertEquals(0, walStream.count(), "WAL directory must be empty after checkpoint save");
                 }
@@ -380,6 +1013,8 @@ final class MigrationEndToEndTest {
         final BlockPos endpoint;
         boolean external = true;
         boolean restored;
+        Path failDecisionIn;
+        boolean publishedBeforeRollback;
         int notifications;
         int rollbacks;
 
@@ -407,6 +1042,7 @@ final class MigrationEndToEndTest {
             if (data.isEmpty()) return members -> {};
             return new Placement() {
                 boolean remapped;
+                List<ServerSubLevel> decisionGroup;
 
                 @Override public void remapBlockEntity(UUID id, CompoundTag original, CompoundTag translated) {
                     if (!root.equals(id)) return;
@@ -424,10 +1060,23 @@ final class MigrationEndToEndTest {
                     assertNull(target.translate(BlockPos.ZERO));
                     assertTrue(SableStructureApi.get().isMigrating(child));
                     if (rollbacks == 1) throw new IllegalStateException("Graph restoration aborted");
+                    if (failDecisionIn != null) {
+                        decisionGroup = members;
+                        try (var paths = Files.newDirectoryStream(failDecisionIn, "*.wal")) {
+                            var wal = paths.iterator().next();
+                            Files.createDirectory(wal.resolveSibling(wal.getFileName() + ".tmp"));
+                            failDecisionIn = null;
+                        } catch (IOException ex) {
+                            throw new java.io.UncheckedIOException(ex);
+                        }
+                    }
                     restored = true;
                 }
 
                 @Override public void rollback() {
+                    if (decisionGroup != null) {
+                        publishedBeforeRollback = decisionGroup.stream().allMatch(m -> m.getLastSerializationPointer() != null);
+                    }
                     rollbacks++;
                 }
 
@@ -500,6 +1149,7 @@ final class MigrationEndToEndTest {
                 CompletableFuture<MigrationResult> rejected = SableStructureApi.get().delete(Level.NETHER, fastId);
                 assertEquals(MigrationStatus.PREFLIGHT_FAILED, rejected.getNow(null).status());
                 // Shutdown saves still flush WAL while activeEngine is alive
+                env.nether.map.saveAll();
                 StructureMigrationEngine.onLevelSave(env.overworld);
                 StructureMigrationEngine.onLevelSave(env.nether);
                 Path walDir = dirPathVault(env.rootDir).resolve("in_flight");
@@ -561,13 +1211,7 @@ final class MigrationEndToEndTest {
             env.nether.clearInMemoryHoldingChunks();
             assertNull(env.nether.container.getSubLevel(rollForwardShipId));
             assertNull(env.nether.map.getHoldingSubLevel(rollForwardShipId));
-            var recoveryOpsCls = Class.forName("com.moepus.sablebettertps.migration.engine.MigrationRecoveryOps");
-            var scanMethod = recoveryOpsCls.getDeclaredMethod("scanRawSubLevelUuids", SubLevelStorage.class);
-            scanMethod.setAccessible(true);
-            @SuppressWarnings("unchecked")
-            Set<UUID> rawDiskIds = (Set<UUID>) scanMethod.invoke(null, env.nether.storage);
-            assertTrue(rawDiskIds.contains(rollForwardShipId),
-                    "scanRawSubLevelUuids must discover persisted sub-level from r.*.*.slvlr on disk");
+            assertEquals(StorageReadStatus.PRESENT, disk(env.nether).persisted(rollForwardShipId));
             UUID unpackForwardTx = UUID.randomUUID();
             wal.beginStaging(unpackForwardTx, InFlightTransferWal.Operation.UNPACK,
                     null, Level.NETHER.location().toString(), rollForwardArchiveId, List.of(rollForwardShipId));
@@ -582,6 +1226,8 @@ final class MigrationEndToEndTest {
                     Level.OVERWORLD.location().toString(), Level.NETHER.location().toString(),
                     null, List.of(survivorId));
             wal.markCommittedPendingFlush(tpCrashTx);
+
+            env.overworld.map.saveAll();
 
             // Boot engine -> runs startup recovery
             StructureMigrationEngine.onServerStarted(env.server);
@@ -1399,6 +2045,23 @@ final class MigrationEndToEndTest {
     }
 
     private static final class TestContainer extends ServerSubLevelContainer {
+        boolean refuseRemoval;
+        boolean throwOnRemoval;
+        boolean failOnce;
+
+        @Override
+        public void removeSubLevel(int x, int z, dev.ryanhcode.sable.sublevel.storage.SubLevelRemovalReason reason) {
+            if (failOnce) {
+                failOnce = false;
+                throw new IllegalStateException("Transient source removal failure");
+            }
+            if (refuseRemoval) {
+                if (throwOnRemoval) throw new IllegalStateException("Injected source removal failure");
+                return;
+            }
+            super.removeSubLevel(x, z, reason);
+        }
+
         TestContainer(ServerLevel level, int logSide, int logPlot, int originX, int originZ) {
             super(level, logSide, logPlot, originX, originZ);
         }

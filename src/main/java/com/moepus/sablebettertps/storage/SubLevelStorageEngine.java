@@ -1,3 +1,10 @@
+// Formal-Spec: formal/tla/CheckpointSave.tla sha256:8a9f26c88575b494a4f223b3c0eb840cfe791c9235a4598e6782ffa901fae41d
+// Formal-Spec: formal/tla/CheckpointGate.tla sha256:38e5f46631923f53e10827cc4f2d43dd4df5ede70b85facf620c8675e0f026f5
+// Formal-Spec: formal/tla/CheckpointRecovery.cfg sha256:68a5b0fe0db0afc24876db1b432489f05095d4fd6d57dd60ccc795b58119961b
+// Formal-Spec: formal/tla/CheckpointRecovery.tla sha256:c69f69d7b5c271da0e5371cdce157de58e9f129dfcb0c58cfe9ecf782575488e
+// Formal-Spec: formal/tla/UnpackCheckpoint.cfg sha256:5321a80fdadc24a30f3fed21b6d5ae6c52fd6f52e1546ff8669930ee9ad1ad96
+// Formal-Spec: formal/tla/UnpackCheckpoint.tla sha256:e7f555f4711be10a405aecd4db605819c35080514d91863d054ab733a38946e2
+// Formal-Spec: formal/SableBetterTpsVerify/UnpackCheckpoint.lean sha256:07f20d614409c8674ea5173303ac43a0a639d51648fc096f844f123959525066
 // Formal-Spec: formal/SableBetterTpsVerify/TwoPhaseStorage.lean sha256:2e776df03c02a85dcdde8f4a82556fa00770215f093e7ac86d5662f1953f4554
 // Formal-Spec: formal/tla/AsyncTwoPhaseStorage.cfg sha256:12e2b46b84b1b1aeb230ad786855c8992f540cf46bff0a5a1cc4ca3338d69bfe
 // Formal-Spec: formal/tla/AsyncTwoPhaseStorage.tla sha256:09eee253798ee6be2667fff02dd475672f835b5362eac07984a33fade4f02cab
@@ -268,6 +275,55 @@ public final class SubLevelStorageEngine implements Closeable {
             if (staged != null && staged.value == null) return false;
             return id.equals(catalog.ownerOf(slot));
         }
+    }
+
+    boolean retiring(Set<UUID> ids) {
+        synchronized (stateLock) {
+            return deletions.values().stream().anyMatch(ids::contains);
+        }
+    }
+
+    boolean reclaimed(GlobalSavedSubLevelPointer pointer) {
+        var slot = new Slot(pointer.chunkPos(), pointer.local());
+        synchronized (stateLock) {
+            return catalog.isRegionLoaded(ChunkPos.asLong(slot.file.x(), slot.file.z()))
+                    && !catalog.isOccupied(slot) && !stagedPayloads.containsKey(slot);
+        }
+    }
+
+    /** A live object or a staged owner is not a checkpoint. Require the committed index and payload. */
+    public boolean durable(UUID id, GlobalSavedSubLevelPointer pointer) {
+        if (pointer == null) return false;
+        var slot = new Slot(pointer.chunkPos(), pointer.local());
+        synchronized (stateLock) {
+            var index = durableIndices.get(pointer.chunkPos().toLong());
+            return index != null && !closed && !deletions.containsValue(id)
+                    && !catalog.isUnwritable(slot) && id.equals(catalog.ownerOf(slot))
+                    && !stagedPayloads.containsKey(slot) && !stagedHoldingIndices.containsKey(pointer.chunkPos().toLong())
+                    && Arrays.stream(index).anyMatch(word -> word == pointer.local().packed());
+        }
+    }
+
+    /** For evicted members and restart only. Unknown/corrupt storage must never authorize cleanup. */
+    public StorageReadStatus persisted(UUID id) {
+        if (isKnownAbsent(id)) return StorageReadStatus.ABSENT;
+        ChunkPos pos;
+        try {
+            pos = findIndexed(id);
+        } catch (UncheckedIOException | NumberFormatException ex) {
+            LogUtils.getLogger().error("Cannot verify persisted sub-level {}", id, ex);
+            return StorageReadStatus.IO_ERROR;
+        }
+        if (pos == null) return StorageReadStatus.IO_ERROR;
+        var chunk = read(pos).value();
+        if (chunk == null) return StorageReadStatus.IO_ERROR;
+        for (var local : chunk.getSubLevelPointers()) {
+            var pointer = new GlobalSavedSubLevelPointer(pos, local.storageIndex(), local.subLevelIndex());
+            if (!durable(id, pointer)) continue;
+            var data = load(pos, local).value();
+            if (data != null && id.equals(data.uuid())) return StorageReadStatus.PRESENT;
+        }
+        return StorageReadStatus.IO_ERROR;
     }
 
     synchronized void retire(UUID id, GlobalSavedSubLevelPointer pointer) {

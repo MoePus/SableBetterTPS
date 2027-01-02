@@ -1,3 +1,9 @@
+// Formal-Spec: formal/tla/CheckpointGate.tla sha256:38e5f46631923f53e10827cc4f2d43dd4df5ede70b85facf620c8675e0f026f5
+// Formal-Spec: formal/tla/CheckpointRecovery.cfg sha256:68a5b0fe0db0afc24876db1b432489f05095d4fd6d57dd60ccc795b58119961b
+// Formal-Spec: formal/tla/CheckpointRecovery.tla sha256:c69f69d7b5c271da0e5371cdce157de58e9f129dfcb0c58cfe9ecf782575488e
+// Formal-Spec: formal/tla/UnpackCheckpoint.cfg sha256:5321a80fdadc24a30f3fed21b6d5ae6c52fd6f52e1546ff8669930ee9ad1ad96
+// Formal-Spec: formal/tla/UnpackCheckpoint.tla sha256:e7f555f4711be10a405aecd4db605819c35080514d91863d054ab733a38946e2
+// Formal-Spec: formal/SableBetterTpsVerify/UnpackCheckpoint.lean sha256:07f20d614409c8674ea5173303ac43a0a639d51648fc096f844f123959525066
 package com.moepus.sablebettertps.migration.vault;
 
 import java.io.ByteArrayInputStream;
@@ -13,7 +19,6 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -24,10 +29,8 @@ import org.jetbrains.annotations.Nullable;
 /**
  * Checkpoint-bound transient write-ahead log stored under {@code world/sable_vault/in_flight/<txId>.wal}.
  *
- * <p>Records transition from {@link State#STAGING} (written before target staging) to
- * {@link State#COMMITTED_PENDING_FLUSH} (written at the non-rollback commit boundary). Once
- * {@link #onDimensionSaved(String)} confirms that every affected dimension has completed a save
- * checkpoint, the WAL file is physically deleted so no historical transaction log accumulates.
+ * <p>STAGING is reversible. TARGET_DURABLE seals a group after its storage commit and
+ * before source removal. COMMITTED_PENDING_FLUSH covers PACK and pre-barrier records.
  */
 public final class InFlightTransferWal {
     public static final int MAGIC = 0x5342574C;
@@ -41,7 +44,9 @@ public final class InFlightTransferWal {
 
     public enum State {
         STAGING,
-        COMMITTED_PENDING_FLUSH
+        COMMITTED_PENDING_FLUSH,
+        // Append only: ordinal 0 and 1 are already on disk.
+        TARGET_DURABLE
     }
 
     public enum Operation {
@@ -68,15 +73,9 @@ public final class InFlightTransferWal {
             subLevelUuids = List.copyOf(subLevelUuids);
         }
 
-        public Set<String> affectedDimensions() {
-            var dims = new HashSet<String>(2);
-            if (sourceDimension != null) {
-                dims.add(sourceDimension);
-            }
-            if (targetDimension != null) {
-                dims.add(targetDimension);
-            }
-            return Collections.unmodifiableSet(dims);
+        public boolean conflicts(Set<UUID> members, Set<UUID> archives) {
+            return archiveId != null && archives.contains(archiveId)
+                    || !Collections.disjoint(members, subLevelUuids);
         }
 
         public WalRecord withState(State nextState) {
@@ -105,17 +104,8 @@ public final class InFlightTransferWal {
         }
     }
 
-    private static final class TrackedTx {
-        WalRecord record;
-        final Set<String> flushedDimensions = new HashSet<>(2);
-
-        TrackedTx(WalRecord record) {
-            this.record = record;
-        }
-    }
-
     private final Path inFlightDir;
-    private final Map<UUID, TrackedTx> activeTx = new HashMap<>();
+    private final Map<UUID, WalRecord> activeTx = new HashMap<>();
 
     private InFlightTransferWal(Path inFlightDir) {
         this.inFlightDir = Objects.requireNonNull(inFlightDir, "inFlightDir");
@@ -143,6 +133,17 @@ public final class InFlightTransferWal {
         return activeTx.size();
     }
 
+    public synchronized List<WalRecord> pending() {
+        return List.copyOf(activeTx.values());
+    }
+
+    public synchronized boolean intersects(Set<UUID> members, Set<UUID> archives) {
+        for (var rec : activeTx.values()) {
+            if (rec.conflicts(members, archives)) return true;
+        }
+        return false;
+    }
+
     public synchronized WalRecord beginStaging(
             UUID txId,
             Operation operation,
@@ -166,70 +167,46 @@ public final class InFlightTransferWal {
                 System.currentTimeMillis()
         );
         VaultFileOps.writeAtomic(walPath(txId), encode(record));
-        activeTx.put(txId, new TrackedTx(record));
+        activeTx.put(txId, record);
         return record;
     }
 
     public synchronized WalRecord markCommittedPendingFlush(UUID txId) throws IOException {
-        Objects.requireNonNull(txId, "txId");
-        TrackedTx tracked = activeTx.get(txId);
-        if (tracked == null) {
-            throw new IOException("Unknown transaction in WAL: " + txId);
-        }
-        if (tracked.record.state() == State.COMMITTED_PENDING_FLUSH) {
-            return tracked.record;
-        }
-        WalRecord committed = tracked.record.withState(State.COMMITTED_PENDING_FLUSH);
-        VaultFileOps.writeAtomic(walPath(txId), encode(committed));
-        tracked.record = committed;
-        tracked.flushedDimensions.clear();
-        return committed;
+        return transition(txId, State.COMMITTED_PENDING_FLUSH);
     }
 
-    public synchronized void abortAndDelete(UUID txId) throws IOException {
-        Objects.requireNonNull(txId, "txId");
-        activeTx.remove(txId);
-        VaultFileOps.deleteDurable(walPath(txId));
+    public synchronized WalRecord markTargetDurable(UUID txId) throws IOException {
+        return transition(txId, State.TARGET_DURABLE);
     }
 
-    /**
-     * Records that {@code dimensionId} has completed a checkpoint save. Any
-     * {@link State#COMMITTED_PENDING_FLUSH} transaction whose affected dimensions have all saved
-     * is physically deleted from disk and returned so the caller can finalize staged vault unlinks.
-     */
-    public synchronized List<WalRecord> onDimensionSaved(String dimensionId) throws IOException {
-        Objects.requireNonNull(dimensionId, "dimensionId");
-        if (activeTx.isEmpty()) {
-            return List.of();
+    private WalRecord transition(UUID txId, State state) throws IOException {
+        var current = activeTx.get(txId);
+        if (current == null) throw new IOException("Unknown transaction in WAL: " + txId);
+        if (current.state() == state) return current;
+        if (current.state() == State.TARGET_DURABLE || state == State.TARGET_DURABLE && current.targetDimension() == null) {
+            throw new IOException("Invalid WAL transition for " + txId);
         }
-        var completed = new ArrayList<WalRecord>();
-        var toRemove = new ArrayList<UUID>();
-        for (var entry : activeTx.entrySet()) {
-            TrackedTx tracked = entry.getValue();
-            WalRecord rec = tracked.record;
-            if (rec.state() != State.COMMITTED_PENDING_FLUSH) {
-                continue;
-            }
-            Set<String> affected = rec.affectedDimensions();
-            if (affected.contains(dimensionId)) {
-                tracked.flushedDimensions.add(dimensionId);
-            }
-            if (tracked.flushedDimensions.containsAll(affected)) {
-                VaultFileOps.deleteDurable(walPath(rec.txId()));
-                completed.add(rec);
-                toRemove.add(rec.txId());
-            }
+        var next = current.withState(state);
+        VaultFileOps.writeAtomic(walPath(txId), encode(next));
+        activeTx.put(txId, next);
+        return next;
+    }
+
+    /** A failed unlink must leave the sealed WAL on disk and in the migration gate. */
+    public synchronized void finishCommit(UUID txId, StructureVaultStore store) throws IOException {
+        var record = activeTx.get(txId);
+        if (record == null || record.state() == State.STAGING
+                || record.operation() != Operation.PACK && record.state() != State.TARGET_DURABLE) {
+            throw new IOException("Unconfirmed migration " + txId);
         }
-        for (UUID id : toRemove) {
-            activeTx.remove(id);
-        }
-        return completed;
+        if (record.operation() == Operation.UNPACK) store.finalizeUnlinked(record.archiveId());
+        completeRecovery(txId);
     }
 
     /**
      * Scans the WAL directory on startup, cleans up incomplete {@code .wal.tmp} files, quarantines
      * corrupted WAL files, and partitions valid records into rollback ({@link State#STAGING}) and
-     * roll-forward ({@link State#COMMITTED_PENDING_FLUSH}) queues.
+     * roll-forward queues.
      */
     public synchronized RecoveryPlan scanForRecovery() throws IOException {
         Files.createDirectories(inFlightDir);
@@ -252,9 +229,10 @@ public final class InFlightTransferWal {
                 if (!name.endsWith(WAL_SUFFIX)) {
                     continue;
                 }
+                byte[] raw = Files.readAllBytes(entry); // I/O failure is not corruption
                 try {
-                    WalRecord record = decode(Files.readAllBytes(entry));
-                    activeTx.put(record.txId(), new TrackedTx(record));
+                    WalRecord record = decode(raw);
+                    activeTx.put(record.txId(), record);
                     if (record.state() == State.STAGING) {
                         toRollback.add(record);
                     } else {
@@ -275,8 +253,8 @@ public final class InFlightTransferWal {
      */
     public synchronized void completeRecovery(UUID txId) throws IOException {
         Objects.requireNonNull(txId, "txId");
-        activeTx.remove(txId);
         VaultFileOps.deleteDurable(walPath(txId));
+        activeTx.remove(txId);
     }
 
     public static byte[] encode(WalRecord record) throws IOException {
